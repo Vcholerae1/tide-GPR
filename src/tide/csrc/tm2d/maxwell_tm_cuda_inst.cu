@@ -2390,13 +2390,23 @@ extern "C" void FUNC(born_backward)(
   dim3 dimGrid_combine(
       (nx_h - 2 * kFdPad + dimBlock_combine.x - 1) / dimBlock_combine.x,
       (ny_h - 2 * kFdPad + dimBlock_combine.y - 1) / dimBlock_combine.y, 1);
-  if (ca_requires_grad && !ca_batched_h) {
-    combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_ca, grad_ca_shot);
+  if (ca_requires_grad) {
+    if (!ca_batched_h) {
+      combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
+          grad_ca, grad_ca_shot);
+    } else {
+      add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
+          grad_ca, grad_ca_shot);
+    }
   }
-  if (cb_requires_grad && !cb_batched_h) {
-    combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_cb, grad_cb_shot);
+  if (cb_requires_grad) {
+    if (!cb_batched_h) {
+      combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
+          grad_cb, grad_cb_shot);
+    } else {
+      add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
+          grad_cb, grad_cb_shot);
+    }
   }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
@@ -2721,13 +2731,23 @@ extern "C" void FUNC(background_vjp_reuse)(
       (nx_h - 2 * kFdPad + dimBlock_combine.x - 1) / dimBlock_combine.x,
       (ny_h - 2 * kFdPad + dimBlock_combine.y - 1) / dimBlock_combine.y, 1);
 
-  if (ca_requires_grad && !ca_batched_h) {
-    combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_ca, grad_ca_shot);
+  if (ca_requires_grad) {
+    if (!ca_batched_h) {
+      combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
+          grad_ca, grad_ca_shot);
+    } else {
+      add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
+          grad_ca, grad_ca_shot);
+    }
   }
-  if (cb_requires_grad && !cb_batched_h) {
-    combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_cb, grad_cb_shot);
+  if (cb_requires_grad) {
+    if (!cb_batched_h) {
+      combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
+          grad_cb, grad_cb_shot);
+    } else {
+      add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
+          grad_cb, grad_cb_shot);
+    }
   }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);

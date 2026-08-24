@@ -976,3 +976,69 @@ def test_tm2d_cuda_coeff_backward_is_exact_at_high_side_pml():
     rhs = torch.sum(depsilon * grad_epsilon + dsigma * grad_sigma)
 
     assert _relative_error(lhs, rhs) < 1e-12
+
+def test_tm2d_cuda_batched_model_coeff_backward_matches_unbatched_loop():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for the TM2D native coeff-gradient test.")
+
+    example = make_tm2d_example(
+        shape=(20, 24),
+        nt=30,
+        grid_spacing=0.02,
+        dt=4e-11,
+        frequency=200e6,
+        device="cuda",
+        source_location=(10, 6),
+        receiver_locations=((10, 12),),
+        pml_width=4,
+        stencil=2,
+    )
+    epsilon = example.epsilon.unsqueeze(0)
+    sigma = example.sigma.unsqueeze(0)
+    mu = example.mu.unsqueeze(0)
+    source_amplitude = example.source_amplitude.repeat(3, 1, 1)
+    source_location = example.source_location.repeat(3, 1, 1)
+    receiver_location = example.receiver_location.repeat(3, 1, 1)
+
+    def gradient(
+        epsilon_arg: torch.Tensor,
+        sigma_arg: torch.Tensor,
+        mu_arg: torch.Tensor,
+        source_amplitude_arg: torch.Tensor,
+        source_location_arg: torch.Tensor,
+        receiver_location_arg: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        epsilon_req = epsilon_arg.clone().requires_grad_(True)
+        sigma_req = sigma_arg.clone().requires_grad_(True)
+        receiver = example.run(
+            epsilon=epsilon_req,
+            sigma=sigma_req,
+            mu=mu_arg,
+            source_amplitude=source_amplitude_arg,
+            source_location=source_location_arg,
+            receiver_location=receiver_location_arg,
+            model_gradient_sampling_interval=5,
+            python_backend=False,
+            storage_mode="device",
+        )[-1]
+        return torch.autograd.grad(receiver.square().sum(), (epsilon_req, sigma_req))
+
+    batched_epsilon, batched_sigma = gradient(
+        epsilon, sigma, mu, source_amplitude, source_location, receiver_location
+    )
+    loop_epsilon = torch.zeros_like(epsilon[0])
+    loop_sigma = torch.zeros_like(sigma[0])
+    for shot in range(source_amplitude.shape[0]):
+        epsilon_grad, sigma_grad = gradient(
+            epsilon[0],
+            sigma[0],
+            mu[0],
+            source_amplitude[shot : shot + 1],
+            source_location[shot : shot + 1],
+            receiver_location[shot : shot + 1],
+        )
+        loop_epsilon += epsilon_grad
+        loop_sigma += sigma_grad
+
+    torch.testing.assert_close(batched_epsilon, loop_epsilon.unsqueeze(0))
+    torch.testing.assert_close(batched_sigma, loop_sigma.unsqueeze(0))
