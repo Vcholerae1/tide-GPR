@@ -70,21 +70,16 @@ Use `fallback=ERROR` for benchmarks and production runs that require a specific 
 ```python
 storage = tide.StorageOptions(
     mode=tide.StorageMode.AUTO,
-    path="./tide-storage",
     compression="bf16",
     bytes_limit_device=4 * 1024**3,
-    bytes_limit_host=24 * 1024**3,
-    chunk_steps=0,
 )
 ```
 
-| Mode | Location | Main trade-off |
+| Mode | Behavior | Main trade-off |
 | --- | --- | --- |
-| `DEVICE` | Compute device | Fastest, highest device memory use |
-| `CPU` | Host memory | Lower VRAM, transfer overhead |
-| `DISK` | Files under `path` | Lowest memory pressure, highest latency |
-| `NONE` | No stored snapshots | Only valid for operations that do not need them |
-| `AUTO` | Selected from byte limits | Convenient, but limits must reflect the actual machine |
+| `DEVICE` | Keep snapshots on the compute device | Lowest latency, highest device memory use |
+| `NONE` | Do not store snapshots | Valid only for operations that do not need them |
+| `AUTO` | Use device storage under the configured limit | Raises `MemoryError` when the limit is insufficient |
 
 BF16 compression reduces snapshot traffic and capacity at the cost of stored-state precision. It does not change the model or arithmetic dtype. Verify gradient impact for the actual objective before enabling it broadly.
 

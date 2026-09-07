@@ -5,15 +5,21 @@ import torch
 
 from .. import staggered
 from ..grid_utils import _normalize_grid_spacing_2d, _normalize_pml_width_2d
+from ..native_execution import (
+    NativeDimension,
+    NativeExecutionPlan,
+    NativeOperation,
+    NativePlanFlag,
+    TM2DBuffer,
+    make_native_buffer_set,
+    make_native_workspace,
+    make_plan_config,
+)
 from ..padding import create_or_pad, zero_interior
 from ..storage import STORAGE_DEVICE, _resolve_storage_compression
-from ..utils import (
-    C0,
-    EP0,
-    compile_material_coefficients,
-    linearize_material_coefficients,
-)
+from ..utils import C0, EP0
 from ..validation import validate_model_gradient_sampling_interval
+from .common import prepare_born_material
 from .tm2d_born_autograd import BornTMForwardFunc
 from .tm2d_helpers import (
     _init_tm_wavefield,
@@ -27,8 +33,6 @@ def borntm_c_cuda(
     mu: torch.Tensor,
     depsilon: torch.Tensor | None,
     dsigma: torch.Tensor | None,
-    dca: torch.Tensor | None,
-    dcb: torch.Tensor | None,
     grid_spacing: float | Sequence[float],
     dt: float,
     source_amplitude: torch.Tensor | None,
@@ -52,14 +56,11 @@ def borntm_c_cuda(
     dm_Hx_z_0: torch.Tensor | None,
     dm_Hz_x_0: torch.Tensor | None,
     nt: int | None,
-    parameterization: str,
     model_gradient_sampling_interval: int,
     linearize_source: bool,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
     n_threads: int | None = None,
     return_background_receiver_amplitudes: bool = False,
     background_cache: dict[str, Any] | None = None,
@@ -67,7 +68,6 @@ def borntm_c_cuda(
     capture_background_adjoint: bool = False,
     enable_second_order: bool = True,
 ):
-    from .. import backend_utils
 
     if epsilon.ndim not in {2, 3}:
         raise NotImplementedError(
@@ -75,11 +75,6 @@ def borntm_c_cuda(
         )
     if sigma.shape != epsilon.shape or mu.shape != epsilon.shape:
         raise RuntimeError("sigma and mu must have the same shape as epsilon")
-    if parameterization not in {"epsilon_sigma", "ca_cb"}:
-        raise ValueError(
-            "parameterization must be 'epsilon_sigma' or 'ca_cb', "
-            f"got {parameterization!r}."
-        )
     device = epsilon.device
 
     source_requires_grad = bool(
@@ -182,74 +177,41 @@ def borntm_c_cuda(
         mu, total_pad, device, dtype, padded_size, mode="replicate"
     )
 
-    material = compile_material_coefficients(
-        epsilon_padded,
-        sigma_padded,
-        mu_padded,
-        dt,
-    )
     model_batched = epsilon.ndim == 3
     if model_batched and int(epsilon.shape[0]) != n_shots:
         raise ValueError("Native batched borntm currently requires one model per shot.")
-    ca = material["ca"].contiguous()
-    cb = material["cb"].contiguous()
-    cq = material["cq"].contiguous()
-    if not model_batched:
-        ca = ca[None, :, :]
-        cb = cb[None, :, :]
-        cq = cq[None, :, :]
 
-    if parameterization == "epsilon_sigma":
-        depsilon_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype)
-            if depsilon is None
-            else depsilon,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dsigma_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dca_padded, dcb_padded = linearize_material_coefficients(
-            epsilon_padded,
-            sigma_padded,
-            material["ca"],
-            material["cb"],
-            dt,
-            depsilon_r=depsilon_padded,
-            dsigma=dsigma_padded,
-        )
-    else:
-        dca_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dca is None else dca,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dcb_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dcb is None else dcb,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-
-    dca_native = dca_padded.contiguous()
-    dcb_native = dcb_padded.contiguous()
+    depsilon_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if depsilon is None else depsilon,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
+    )
+    dsigma_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
+    )
+    ca, cb, cq, dca_native, dcb_native = prepare_born_material(
+        epsilon_padded.contiguous(),
+        sigma_padded.contiguous(),
+        mu_padded.contiguous(),
+        depsilon_padded.contiguous(),
+        dsigma_padded.contiguous(),
+        dt,
+        dimension=NativeDimension.TM2D,
+    )
     if not model_batched:
-        dca_native = dca_native[None, :, :]
-        dcb_native = dcb_native[None, :, :]
+        ca = ca.unsqueeze(0)
+        cb = cb.unsqueeze(0)
+        cq = cq.unsqueeze(0)
+        dca_native = dca_native.unsqueeze(0)
+        dcb_native = dcb_native.unsqueeze(0)
 
     flat_model_shape = padded_ny * padded_nx
     if source_location is not None and source_location.numel() > 0:
@@ -506,13 +468,11 @@ def borntm_c_cuda(
     )
 
     storage_mode_str = storage_mode.lower()
-    if storage_mode_str not in {"device", "cpu", "disk", "none", "auto"}:
+    if storage_mode_str not in {"device", "none", "auto"}:
         raise ValueError(
-            "storage_mode must be 'device', 'cpu', 'disk', 'none', or 'auto', "
+            "storage_mode must be 'device', 'none', or 'auto', "
             f"but got {storage_mode!r}"
         )
-    if device.type == "cpu" and storage_mode_str == "cpu":
-        storage_mode_str = "device"
     if needs_storage:
         if storage_mode_str == "none":
             raise ValueError(
@@ -526,22 +486,16 @@ def borntm_c_cuda(
                 nt_steps + gradient_sampling_interval - 1
             ) // gradient_sampling_interval
             total_bytes = n_stored * n_shots * shot_bytes_uncomp * 2
-            limit_device = (
-                storage_bytes_limit_device
-                if storage_bytes_limit_device is not None
-                else float("inf")
-            )
-            limit_host = (
-                storage_bytes_limit_host
-                if storage_bytes_limit_host is not None
-                else float("inf")
-            )
-            if device.type == "cuda" and total_bytes <= limit_device:
-                storage_mode_str = "device"
-            elif total_bytes <= limit_host:
-                storage_mode_str = "cpu"
-            else:
-                storage_mode_str = "disk"
+            if (
+                storage_bytes_limit_device is not None
+                and total_bytes > storage_bytes_limit_device
+            ):
+                raise MemoryError(
+                    "Device snapshot storage requires "
+                    f"{total_bytes} bytes, exceeding storage_bytes_limit_device="
+                    f"{storage_bytes_limit_device}."
+                )
+            storage_mode_str = "device"
     elif storage_mode_str == "auto":
         storage_mode_str = "none"
 
@@ -612,7 +566,6 @@ def borntm_c_cuda(
             pml_x1,
             storage_mode_str,
             storage_format,
-            storage_path,
             storage_compression,
             Ey,
             Hx,
@@ -662,7 +615,7 @@ def borntm_c_cuda(
                 )
             captured_cache = {
                 "ey_store": ctx_data["backward_storage_tensors"][0],
-                "curl_store": ctx_data["backward_storage_tensors"][2],
+                "curl_store": ctx_data["backward_storage_tensors"][1],
                 "lambda_store": ctx_data["lambda_store"],
                 "predicted_data": background_receiver_amplitudes.detach(),
                 "storage_format": ctx_data["storage_format"],
@@ -675,16 +628,6 @@ def borntm_c_cuda(
                 ),
             }
     else:
-        forward_func = backend_utils.get_backend_function(
-            "maxwell_tm",
-            "born_forward",
-            stencil,
-            dtype,
-            backend_device,
-        )
-        device_idx = (
-            device.index if device.type == "cuda" and device.index is not None else 0
-        )
         if n_receivers > 0:
             receiver_amplitudes = torch.zeros(
                 nt_steps, n_shots, n_receivers, device=device, dtype=dtype
@@ -703,67 +646,77 @@ def borntm_c_cuda(
             compute_stream_handle = int(
                 getattr(torch.cuda.current_stream(device=device), "cuda_stream", 0) or 0
             )
-
-        forward_func(
-            backend_utils.tensor_to_ptr(ca),
-            backend_utils.tensor_to_ptr(cb),
-            backend_utils.tensor_to_ptr(cq),
-            backend_utils.tensor_to_ptr(dca_native),
-            backend_utils.tensor_to_ptr(dcb_native),
-            backend_utils.tensor_to_ptr(f0),
-            backend_utils.tensor_to_ptr(df),
-            backend_utils.tensor_to_ptr(Ey),
-            backend_utils.tensor_to_ptr(Hx),
-            backend_utils.tensor_to_ptr(Hz),
-            backend_utils.tensor_to_ptr(m_Ey_x),
-            backend_utils.tensor_to_ptr(m_Ey_z),
-            backend_utils.tensor_to_ptr(m_Hx_z),
-            backend_utils.tensor_to_ptr(m_Hz_x),
-            backend_utils.tensor_to_ptr(dEy),
-            backend_utils.tensor_to_ptr(dHx),
-            backend_utils.tensor_to_ptr(dHz),
-            backend_utils.tensor_to_ptr(dm_Ey_x),
-            backend_utils.tensor_to_ptr(dm_Ey_z),
-            backend_utils.tensor_to_ptr(dm_Hx_z),
-            backend_utils.tensor_to_ptr(dm_Hz_x),
-            backend_utils.tensor_to_ptr(receiver_amplitudes),
-            backend_utils.tensor_to_ptr(background_receiver_amplitudes),
-            backend_utils.tensor_to_ptr(ay_flat),
-            backend_utils.tensor_to_ptr(by_flat),
-            backend_utils.tensor_to_ptr(ay_h_flat),
-            backend_utils.tensor_to_ptr(by_h_flat),
-            backend_utils.tensor_to_ptr(ax_flat),
-            backend_utils.tensor_to_ptr(bx_flat),
-            backend_utils.tensor_to_ptr(ax_h_flat),
-            backend_utils.tensor_to_ptr(bx_h_flat),
-            backend_utils.tensor_to_ptr(ky_flat),
-            backend_utils.tensor_to_ptr(ky_h_flat),
-            backend_utils.tensor_to_ptr(kx_flat),
-            backend_utils.tensor_to_ptr(kx_h_flat),
-            backend_utils.tensor_to_ptr(sources_i),
-            backend_utils.tensor_to_ptr(receivers_i),
-            1.0 / dy,
-            1.0 / dx,
-            dt,
-            nt_steps,
-            n_shots,
-            padded_ny,
-            padded_nx,
-            n_sources,
-            n_receivers,
-            gradient_sampling_interval,
-            model_batched,
-            model_batched,
-            model_batched,
-            0,
-            pml_y0,
-            pml_x0,
-            pml_y1,
-            pml_x1,
-            n_threads_val,
-            device_idx,
-            compute_stream_handle,
+        flags = NativePlanFlag(0)
+        if model_batched:
+            flags |= (
+                NativePlanFlag.CA_BATCHED
+                | NativePlanFlag.CB_BATCHED
+                | NativePlanFlag.CQ_BATCHED
+            )
+        buffers = make_native_buffer_set(
+            {
+                TM2DBuffer.CA: ca,
+                TM2DBuffer.CB: cb,
+                TM2DBuffer.CQ: cq,
+                TM2DBuffer.SOURCE: f0,
+                TM2DBuffer.DCA: dca_native,
+                TM2DBuffer.DCB: dcb_native,
+                TM2DBuffer.D_SOURCE: df,
+                TM2DBuffer.EY: Ey,
+                TM2DBuffer.HX: Hx,
+                TM2DBuffer.HZ: Hz,
+                TM2DBuffer.MEMORY_EY_X: m_Ey_x,
+                TM2DBuffer.MEMORY_EY_Z: m_Ey_z,
+                TM2DBuffer.MEMORY_HX_Z: m_Hx_z,
+                TM2DBuffer.MEMORY_HZ_X: m_Hz_x,
+                TM2DBuffer.D_EY: dEy,
+                TM2DBuffer.D_HX: dHx,
+                TM2DBuffer.D_HZ: dHz,
+                TM2DBuffer.D_MEMORY_EY_X: dm_Ey_x,
+                TM2DBuffer.D_MEMORY_EY_Z: dm_Ey_z,
+                TM2DBuffer.D_MEMORY_HX_Z: dm_Hx_z,
+                TM2DBuffer.D_MEMORY_HZ_X: dm_Hz_x,
+                TM2DBuffer.D_RECEIVER: receiver_amplitudes,
+                TM2DBuffer.BACKGROUND_RECEIVER: background_receiver_amplitudes,
+                TM2DBuffer.CPML_AY: ay_flat,
+                TM2DBuffer.CPML_BY: by_flat,
+                TM2DBuffer.CPML_AYH: ay_h_flat,
+                TM2DBuffer.CPML_BYH: by_h_flat,
+                TM2DBuffer.CPML_AX: ax_flat,
+                TM2DBuffer.CPML_BX: bx_flat,
+                TM2DBuffer.CPML_AXH: ax_h_flat,
+                TM2DBuffer.CPML_BXH: bx_h_flat,
+                TM2DBuffer.CPML_KY: ky_flat,
+                TM2DBuffer.CPML_KYH: ky_h_flat,
+                TM2DBuffer.CPML_KX: kx_flat,
+                TM2DBuffer.CPML_KXH: kx_h_flat,
+                TM2DBuffer.SOURCE_INDEX: sources_i,
+                TM2DBuffer.RECEIVER_INDEX: receivers_i,
+            }
         )
+        workspace = make_native_workspace({}, stream=compute_stream_handle)
+        config = make_plan_config(
+            dimension=NativeDimension.TM2D,
+            operation=NativeOperation.JVP,
+            device=backend_device,
+            dtype=dtype,
+            stencil=stencil,
+            nt=nt_steps,
+            n_shots=n_shots,
+            spatial_shape=(padded_ny, padded_nx),
+            n_sources_per_shot=n_sources,
+            n_receivers_per_shot=n_receivers,
+            step_ratio=gradient_sampling_interval,
+            start_t=0,
+            pml=(pml_y0, pml_x0, pml_y1, pml_x1),
+            reciprocal_spacing=(1.0 / dy, 1.0 / dx),
+            dt=dt,
+            flags=flags,
+            background_n_shots=n_shots,
+            n_threads=n_threads_val,
+        )
+        with NativeExecutionPlan(config) as plan:
+            plan.execute_forward(buffers, workspace=workspace)
         dEy_out, dHx_out, dHz_out = dEy, dHx, dHz
         dm_Ey_x_out, dm_Ey_z_out, dm_Hx_z_out, dm_Hz_x_out = (
             dm_Ey_x,

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import pytest
+import tide
 import torch
 import warnings
 from numerical_utils import MaxwellExample, make_tm2d_example, make_maxwell3d_example
 from tide import backend_utils, staggered
-from tide.maxwell.common import _get_ctx_handle, _release_ctx_handle
+from tide.maxwell.common import (
+    _get_ctx_handle,
+    _release_ctx_handle,
+    prepare_born_material,
+)
 from tide.maxwell.tm2d_born_autograd import BornTMForwardFunc
+from tide.native_execution import NativeDimension
 from tide.storage import STORAGE_FORMAT_BF16, STORAGE_FORMAT_FULL
+from tide.utils import compile_material_coefficients, linearize_material_coefficients
 
 # --- test_born_tm2d.py ---
 
@@ -35,6 +42,88 @@ def born_tm_setup() -> MaxwellExample:
     epsilon = example.epsilon.clone()
     epsilon[6:8, 7:9] = 4.4
     return example.updated(epsilon=epsilon)
+
+
+@pytest.mark.skipif(
+    not backend_utils.is_backend_available(), reason="native backend not available"
+)
+def test_native_tm2d_born_background_vjp_matches_regular_vjp(
+    born_tm_setup: MaxwellExample,
+) -> None:
+    epsilon = born_tm_setup.epsilon.clone().requires_grad_(True)
+    sigma = born_tm_setup.sigma.clone().requires_grad_(True)
+    regular = born_tm_setup.updated(epsilon=epsilon, sigma=sigma).run(
+        python_backend=False
+    )[-1]
+    regular_grad = torch.autograd.grad(regular.square().sum(), (epsilon, sigma))
+
+    epsilon = born_tm_setup.epsilon.clone().requires_grad_(True)
+    sigma = born_tm_setup.sigma.clone().requires_grad_(True)
+    born = born_tm_setup.updated(epsilon=epsilon, sigma=sigma).run_born(
+        depsilon=torch.zeros_like(epsilon),
+        bg_receiver_location=born_tm_setup.receiver_location,
+        python_backend=False,
+    )
+    born_grad = torch.autograd.grad(born[-2].square().sum(), (epsilon, sigma))
+
+    for actual, expected in zip(born_grad, regular_grad, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.skipif(
+    not backend_utils.is_backend_available(), reason="native backend not available"
+)
+def test_native_born_material_prepare_matches_eager_autograd() -> None:
+    torch.manual_seed(9)
+    epsilon = (2.0 + torch.rand(4, 5, dtype=torch.float64)).requires_grad_()
+    sigma = (1e-3 * torch.rand(4, 5, dtype=torch.float64)).requires_grad_()
+    mu = torch.ones_like(epsilon)
+    depsilon = torch.randn_like(epsilon).requires_grad_()
+    dsigma = (1e-3 * torch.randn_like(epsilon)).requires_grad_()
+    dt = 1e-11
+
+    actual = prepare_born_material(
+        epsilon,
+        sigma,
+        mu,
+        depsilon,
+        dsigma,
+        dt,
+        dimension=NativeDimension.TM2D,
+    )
+    material = compile_material_coefficients(epsilon, sigma, mu, dt)
+    expected_dca, expected_dcb = linearize_material_coefficients(
+        epsilon,
+        sigma,
+        material["ca"],
+        material["cb"],
+        dt,
+        depsilon,
+        dsigma,
+    )
+    expected = (
+        material["ca"],
+        material["cb"],
+        material["cq"],
+        expected_dca,
+        expected_dcb,
+    )
+    for actual_part, expected_part in zip(actual, expected, strict=True):
+        torch.testing.assert_close(actual_part, expected_part)
+
+    weights = tuple(torch.randn_like(part) for part in actual)
+    inputs = (epsilon, sigma, depsilon, dsigma)
+    actual_grad = torch.autograd.grad(
+        sum((part * weight).sum() for part, weight in zip(actual, weights)),
+        inputs,
+        retain_graph=True,
+    )
+    expected_grad = torch.autograd.grad(
+        sum((part * weight).sum() for part, weight in zip(expected, weights)),
+        inputs,
+    )
+    for actual_part, expected_part in zip(actual_grad, expected_grad, strict=True):
+        torch.testing.assert_close(actual_part, expected_part)
 
 
 def _tm2d_born_outputs(
@@ -152,6 +241,68 @@ def test_borntm_matches_maxwelltm_taylor_expansion(born_tm_setup):
 
     assert errors[1] < 0.35 * errors[0]
     assert errors[2] < 0.35 * errors[1]
+
+
+@pytest.mark.parametrize("backend", ["native", "reference"])
+@pytest.mark.parametrize("parameter", ["epsilon", "sigma"])
+def test_public_tm2d_jvp_with_model_edges_matches_forward_fd(backend, parameter):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for FP64 edge-direction regressions")
+    if backend == "native" and not backend_utils.is_backend_available():
+        pytest.skip("native backend not available")
+    case = make_tm2d_example(
+        shape=(8, 9),
+        nt=72,
+        grid_spacing=0.02,
+        dt=4e-11,
+        frequency=600e6,
+        peak_time=8 * 4e-11,
+        dtype=torch.float64,
+        device="cuda",
+        sigma=5e-3,
+        source_location=(3, 3),
+        receiver_locations=((0, 3), (7, 4), (3, 0), (4, 8), (3, 5)),
+        pml_width=3,
+        stencil=2,
+    )
+    operator = tide.MaxwellTM(
+        tide.Discretization(
+            case.grid_spacing,
+            case.dt,
+            stencil=case.stencil,
+            boundary=tide.CPML(case.pml_width),
+            max_velocity=1.6e8,
+        ),
+        tide.Experiment(
+            tide.Acquisition(case.source_location, case.receiver_location),
+            case.source_amplitude,
+        ),
+        execution=tide.ExecutionOptions(backend=tide.BackendPreference(backend)),
+        storage=tide.StorageOptions(compression=False),
+        model_gradient_sampling_interval=1,
+    )
+    generator = torch.Generator().manual_seed(53)
+    scale = 0.2 if parameter == "epsilon" else 2e-3
+    perturbation = scale * torch.randn(
+        case.epsilon.shape, generator=generator, dtype=torch.float64
+    ).to(case.epsilon.device)
+    direction = tide.EMDirection(**{parameter: perturbation})
+    model = tide.EMModel(case.epsilon, case.sigma, case.mu)
+    with operator.linearize(model) as linearized:
+        actual = linearized.jvp(direction).receiver_data
+
+    # The early pulse crosses the entire model; nonzero edge directions must
+    # differentiate the replicated material in the PML, not zero-pad it.
+    step = 1e-3
+    receivers = []
+    with torch.no_grad():
+        for signed_step in (step, -step):
+            fields = {"epsilon": case.epsilon, "sigma": case.sigma, "mu": case.mu}
+            fields[parameter] = fields[parameter] + signed_step * perturbation
+            receivers.append(operator(tide.EMModel(**fields)).receiver_data)
+    expected = (receivers[0] - receivers[1]) / (2 * step)
+    relative_error = (actual - expected).norm() / expected.norm()
+    assert float(relative_error.detach()) < 2e-6
 
 
 def test_borntm_returns_background_wavefields_and_receivers(born_tm_setup):
@@ -788,178 +939,6 @@ def test_native_born3d_autograd_matches_python_reference_direction(born_3d_setup
     assert _em3d_cosine(grad_native, grad_reference) > 0.99
 
 
-def test_born3d_autograd_samples_saved_gradient_intermediates(monkeypatch):
-    from tide.maxwell.maxwell3d_born_autograd import Born3DForwardFunc
-
-    class _Ctx:
-        def save_for_backward(self, *tensors):
-            self.saved_tensors = tensors
-
-    def fake_backend(*_args):
-        return None
-
-    monkeypatch.setattr(
-        backend_utils, "get_backend_function", lambda *_args: fake_backend
-    )
-
-    device = torch.device("cpu")
-    dtype = torch.float64
-    nt, n_shots, nz, ny, nx = 7, 1, 3, 4, 5
-    field_shape = (n_shots, nz, ny, nx)
-    dca = torch.zeros(1, nz, ny, nx, device=device, dtype=dtype, requires_grad=True)
-    dcb = torch.zeros_like(dca)
-    ca = torch.ones_like(dca)
-    cb = torch.ones_like(dca)
-    cq = torch.ones_like(dca)
-    f0 = torch.empty(0, device=device, dtype=dtype)
-    df = torch.empty(0, device=device, dtype=dtype)
-    profiles = tuple(torch.zeros(1, device=device, dtype=dtype) for _ in range(18))
-    indices = (
-        torch.empty(0, device=device, dtype=torch.long),
-        torch.empty(0, device=device, dtype=torch.long),
-    )
-    background_wavefields = tuple(
-        torch.zeros(field_shape, device=device, dtype=dtype) for _ in range(18)
-    )
-    scattered_wavefields = tuple(
-        torch.zeros(field_shape, device=device, dtype=dtype) for _ in range(18)
-    )
-    ctx = _Ctx()
-
-    Born3DForwardFunc.forward(
-        ctx,
-        dca,
-        dcb,
-        ca,
-        cb,
-        cq,
-        f0,
-        df,
-        profiles,
-        indices,
-        background_wavefields,
-        scattered_wavefields,
-        {
-            "dt": 4.0e-11,
-            "nt": nt,
-            "n_shots": n_shots,
-            "nz": nz,
-            "ny": ny,
-            "nx": nx,
-            "n_sources": 0,
-            "n_receivers": 0,
-            "step_ratio": 3,
-            "accuracy": 2,
-            "pml_z0": 0,
-            "pml_y0": 0,
-            "pml_x0": 0,
-            "pml_z1": nz,
-            "pml_y1": ny,
-            "pml_x1": nx,
-            "source_component_idx": 1,
-            "receiver_component_idx": 1,
-            "n_threads": 0,
-            "rdz": 1.0,
-            "rdy": 1.0,
-            "rdx": 1.0,
-            "backend_device": device,
-        },
-    )
-
-    store_ex = ctx.saved_tensors[-12]
-    assert store_ex.shape == (3, n_shots, nz, ny, nx)
-    assert ctx.meta["step_ratio"] == 3
-
-
-def test_born3d_autograd_uses_bf16_for_saved_snapshots(monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is required for 3D Born BF16 snapshot storage test.")
-
-    from tide.maxwell.maxwell3d_born_autograd import Born3DForwardFunc
-
-    class _Ctx:
-        def save_for_backward(self, *tensors):
-            self.saved_tensors = tensors
-
-    def fake_backend(*_args):
-        return None
-
-    monkeypatch.setattr(
-        backend_utils, "get_backend_function", lambda *_args: fake_backend
-    )
-
-    device = torch.device("cuda")
-    dtype = torch.float32
-    nt, n_shots, nz, ny, nx = 5, 1, 3, 4, 5
-    field_shape = (n_shots, nz, ny, nx)
-    dca = torch.zeros(1, nz, ny, nx, device=device, dtype=dtype, requires_grad=True)
-    dcb = torch.zeros_like(dca, requires_grad=True)
-    ca = torch.ones_like(dca, requires_grad=True)
-    cb = torch.ones_like(dca, requires_grad=True)
-    cq = torch.ones_like(dca)
-    f0 = torch.empty(0, device=device, dtype=dtype)
-    df = torch.empty(0, device=device, dtype=dtype)
-    profiles = tuple(torch.zeros(1, device=device, dtype=dtype) for _ in range(18))
-    indices = (
-        torch.empty(0, device=device, dtype=torch.long),
-        torch.empty(0, device=device, dtype=torch.long),
-    )
-    background_wavefields = tuple(
-        torch.zeros(field_shape, device=device, dtype=dtype) for _ in range(18)
-    )
-    scattered_wavefields = tuple(
-        torch.zeros(field_shape, device=device, dtype=dtype) for _ in range(18)
-    )
-    ctx = _Ctx()
-
-    Born3DForwardFunc.forward(
-        ctx,
-        dca,
-        dcb,
-        ca,
-        cb,
-        cq,
-        f0,
-        df,
-        profiles,
-        indices,
-        background_wavefields,
-        scattered_wavefields,
-        {
-            "dt": 4.0e-11,
-            "nt": nt,
-            "n_shots": n_shots,
-            "nz": nz,
-            "ny": ny,
-            "nx": nx,
-            "n_sources": 0,
-            "n_receivers": 0,
-            "step_ratio": 1,
-            "accuracy": 2,
-            "pml_z0": 0,
-            "pml_y0": 0,
-            "pml_x0": 0,
-            "pml_z1": nz,
-            "pml_y1": ny,
-            "pml_x1": nx,
-            "source_component_idx": 1,
-            "receiver_component_idx": 1,
-            "n_threads": 0,
-            "rdz": 1.0,
-            "rdy": 1.0,
-            "rdx": 1.0,
-            "backend_device": device,
-            "storage_compression": "bf16",
-        },
-    )
-
-    saved = ctx.saved_tensors
-    for tensor in (*saved[-12:-6], *saved[-6:]):
-        assert tensor.dtype == torch.bfloat16
-    assert ctx.meta["storage_format"] == STORAGE_FORMAT_BF16
-    assert ctx.meta["shot_bytes_uncomp"] == nz * ny * nx * 2
-
-
 def test_native_born3d_supports_background_gradients_by_default(
     born_3d_setup,
 ):
@@ -1259,7 +1238,6 @@ def _native_tm2d_born_receivers(
         pml_x1,
         "device",
         storage_format,
-        "",
         storage_compression,
         zeros.clone(),
         zeros.clone(),
@@ -1281,13 +1259,7 @@ def _native_tm2d_born_receivers(
     return outputs[7]
 
 
-def test_tm2d_born_autograd_uses_bf16_for_saved_snapshots(monkeypatch):
-    def fake_backend(*_args):
-        return None
-
-    monkeypatch.setattr(
-        backend_utils, "get_backend_function", lambda *_args: fake_backend
-    )
+def test_tm2d_born_autograd_uses_bf16_for_saved_snapshots():
 
     device = torch.device("cpu")
     dtype = torch.float32
@@ -1343,7 +1315,6 @@ def test_tm2d_born_autograd_uses_bf16_for_saved_snapshots(monkeypatch):
         nx,
         "device",
         STORAGE_FORMAT_BF16,
-        "",
         "bf16",
         zeros.clone(),
         zeros.clone(),

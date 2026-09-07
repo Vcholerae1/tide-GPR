@@ -14,8 +14,8 @@
  *   H_x^{n+1/2} = H_x^{n-1/2} - C_q * ∂E_y/∂z
  *   H_z^{n+1/2} = H_z^{n-1/2} + C_q * ∂E_y/∂x
  *
- * Backward propagation uses the same time-stepping kernels as forward
- * propagation and images the stored forward fields against lambda fields.
+ * Backward propagation applies the exact discrete transpose in reverse phase
+ * order and images stored forward fields against lambda_Ey.
  *
  * Model gradients:
  *   ∂J/∂C_a = Σ_n E_y^n * λ_Ey^{n+1}
@@ -41,6 +41,7 @@
 
 #include "common_cpu.h"
 #include "storage_utils.h"
+#include "native/native_abi.h"
 #define CAT_I(name, accuracy, dtype, device)                                   \
   maxwell_tm_##accuracy##_##dtype##_##name##_##device
 #define CAT(name, accuracy, dtype, device) CAT_I(name, accuracy, dtype, device)
@@ -281,18 +282,6 @@ scatter_boundary_2_cpu_bf16(TIDE_DTYPE *__restrict const hx,
   }
 }
 
-static inline void *boundary_store_ptr(void *store_1, void *store_3,
-                                       int64_t storage_mode, int64_t step_idx,
-                                       int64_t step_elems, size_t elem_size) {
-  size_t const offset_bytes = (size_t)step_idx * (size_t)step_elems * elem_size;
-  if (storage_mode == STORAGE_DEVICE) {
-    return (uint8_t *)store_1 + offset_bytes;
-  }
-  if (storage_mode == STORAGE_CPU && store_3 != NULL) {
-    return (uint8_t *)store_3 + offset_bytes;
-  }
-  return (uint8_t *)store_1;
-}
 
 /*
  * work_* buffers are fully overwritten in [FD_PAD, ny-FD_PAD] x [FD_PAD,

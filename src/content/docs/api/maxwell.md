@@ -85,6 +85,8 @@ $$
 
 and returns `TangentResult.receiver_data` plus a final tangent state. Missing direction fields mean zero perturbation. Each supplied tensor must match the corresponding background material shape, dtype, and device.
 
+For `MaxwellTM` and `Maxwell3D`, model edge values are part of the parameter space. Materials and their `epsilon`/`sigma` directions are replicate-extended through both the PML and finite-difference halo. Changing an edge value therefore changes the corresponding PML material; the VJP accumulates those exterior sensitivities back onto that edge. To keep boundary material fixed during inversion, constrain those model values and set their direction entries to zero.
+
 ```python
 direction = tide.EMDirection(
     epsilon=delta_epsilon,
@@ -142,6 +144,11 @@ J^\top \Phi'' Jv + (DJ[v])^\top \Phi'.
 $$
 
 `tide.workflow.ReceiverObjective.hvp` composes these terms for a receiver objective and supports `mode="gauss_newton"` or `mode="full"`.
+For a leading direction axis `(K, *model.shape)`, use
+`ReceiverObjective.hvp_batch(linearized, directions, mode="gauss_newton", block_size=4)`.
+Eligible native CUDA TM configurations reuse one background history across
+direction blocks and repeated calls; closing the linearization releases it.
+See [ReceiverObjective](/tide-GPR/api/workflow/#receiverobjective) for loss and lifecycle semantics.
 
 ## Standard autograd and explicit VJP
 
@@ -170,5 +177,7 @@ After `close()`, access to `primal` or derivative methods raises. Context-manage
 ## Errors and capability selection
 
 Operator construction validates dimensional agreement between acquisition and solver. Calls also validate material shapes, location bounds, dtype, and supported backend combinations. A native request can fail because of derivative target, storage mode, callbacks, dispersion, device, or missing ABI symbols.
+
+`BackendPreference.NATIVE` requests native execution explicitly and raises when the requested operation is unavailable, even with `FallbackPolicy.REFERENCE`. `BackendPreference.AUTO` allows backend selection; pair it with `FallbackPolicy.ERROR` to reject a reference fallback.
 
 Use `FallbackPolicy.ERROR` when backend identity matters. Use the [capability matrix](/tide-GPR/dev/feature-matrix/) to inspect supported combinations and the [limitations guide](/tide-GPR/guides/limitations/) for current boundaries.

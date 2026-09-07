@@ -48,10 +48,8 @@ A capability row lists the largest target set that the backend family can accept
 
 Storage cells describe accepted public policy for that operation:
 
-- `auto` resolves from configured device and host byte limits.
+- `auto` selects device storage when the configured device byte limit permits.
 - `device` stores eligible trajectory state on the compute device.
-- `cpu` stores on the host.
-- `disk` stores below the configured path.
 - `none` avoids snapshot allocation where the operation permits it.
 
 Native EM3D JVP accepts device or no snapshot storage. Native EM3D second VJP requires device storage. Reference capability is not universally broader: it intentionally follows the same EM3D derivative storage boundaries for operations that lack another implemented path.

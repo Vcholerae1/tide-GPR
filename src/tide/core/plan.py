@@ -100,7 +100,7 @@ def _normalize_storage_mode(value: str) -> StorageMode:
         return StorageMode(str(value).lower())
     except ValueError as exc:
         raise ValueError(
-            "storage_mode must be one of 'auto', 'device', 'cpu', 'disk', or 'none'."
+            "storage_mode must be one of 'auto', 'device', or 'none'."
         ) from exc
 
 
@@ -119,11 +119,8 @@ def compile_simulation_plan(
     mu: torch.Tensor | None = None,
     python_backend: bool | str = False,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
-    storage_chunk_steps: int = 0,
     n_threads: int | None = None,
     fallback: str = "reference",
     has_callbacks: bool = False,
@@ -228,11 +225,8 @@ def compile_simulation_plan(
         ),
         storage=StorageOptions(
             mode=resolved_storage_mode,
-            path=storage_path,
             compression=storage_compression,
             bytes_limit_device=storage_bytes_limit_device,
-            bytes_limit_host=storage_bytes_limit_host,
-            chunk_steps=storage_chunk_steps,
         ),
         operation=resolved_operation,
         has_callbacks=has_callbacks,

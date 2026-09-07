@@ -54,45 +54,16 @@ namespace FUNC(Inst) {
 
 namespace {
 
-struct ScopedEventArray {
-  cudaEvent_t events[NUM_BUFFERS]{};
-
-  ~ScopedEventArray() {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      if (events[i] != nullptr) {
-        cudaEventDestroy(events[i]);
-      }
-    }
-  }
-};
 
 static inline cudaStream_t resolve_cuda_stream(void *const stream_handle) {
   return stream_handle != nullptr ? reinterpret_cast<cudaStream_t>(stream_handle)
                                   : static_cast<cudaStream_t>(0);
 }
 
-static inline size_t ring_storage_offset_bytes(
-    int64_t const step_idx, int64_t const storage_mode,
-    size_t const bytes_per_step_store) {
-  if (storage_mode == STORAGE_DEVICE) {
-    return static_cast<size_t>(step_idx) * bytes_per_step_store;
-  }
-  if (storage_mode == STORAGE_CPU || storage_mode == STORAGE_DISK) {
-    return static_cast<size_t>(step_idx % NUM_BUFFERS) * bytes_per_step_store;
-  }
-  return 0;
-}
 
-static inline size_t cpu_linear_storage_offset_bytes(
-    int64_t const step_idx, int64_t const storage_mode,
-    size_t const bytes_per_step_store) {
-  if (storage_mode == STORAGE_CPU) {
-    return static_cast<size_t>(step_idx) * bytes_per_step_store;
-  }
-  if (storage_mode == STORAGE_DISK) {
-    return static_cast<size_t>(step_idx % NUM_BUFFERS) * bytes_per_step_store;
-  }
-  return 0;
+static inline size_t storage_offset_bytes(
+    int64_t const step_idx, size_t const bytes_per_step_store) {
+  return static_cast<size_t>(step_idx) * bytes_per_step_store;
 }
 
 template <typename T>
@@ -101,53 +72,56 @@ __host__ __device__ __forceinline__ T tide_max(T a, T b) {
 }
 
 constexpr TIDE_DTYPE kEp0 = (TIDE_DTYPE)8.8541878128e-12;
+constexpr TIDE_DTYPE kMu0 = (TIDE_DTYPE)1.2566370614359173e-6;
 
-__constant__ TIDE_DTYPE rdz;
-__constant__ TIDE_DTYPE rdy;
-__constant__ TIDE_DTYPE rdx;
+struct EM3DDeviceConfig {
+  TIDE_DTYPE rdz;
+  TIDE_DTYPE rdy;
+  TIDE_DTYPE rdx;
+  int64_t n_shots;
+  int64_t nz;
+  int64_t ny;
+  int64_t nx;
+  int64_t shot_numel;
+  int64_t n_sources_per_shot;
+  int64_t n_receivers_per_shot;
+  int64_t pml_z0;
+  int64_t pml_y0;
+  int64_t pml_x0;
+  int64_t pml_z1;
+  int64_t pml_y1;
+  int64_t pml_x1;
+  bool ca_batched;
+  bool cb_batched;
+  bool cq_batched;
+  bool compact_cpml_states;
+};
 
-__constant__ int64_t n_shots;
-__constant__ int64_t nz;
-__constant__ int64_t ny;
-__constant__ int64_t nx;
-__constant__ int64_t shot_numel;
-__constant__ int64_t n_sources_per_shot;
-__constant__ int64_t n_receivers_per_shot;
-
-__constant__ int64_t pml_z0;
-__constant__ int64_t pml_y0;
-__constant__ int64_t pml_x0;
-__constant__ int64_t pml_z1;
-__constant__ int64_t pml_y1;
-__constant__ int64_t pml_x1;
-
-__constant__ bool ca_batched;
-__constant__ bool cb_batched;
-__constant__ bool cq_batched;
-__constant__ bool compact_cpml_states;
+#define EM3D_BIND_DEVICE_CONFIG()                                             \
+  TIDE_DTYPE const rdz = config.rdz;                                         \
+  TIDE_DTYPE const rdy = config.rdy;                                         \
+  TIDE_DTYPE const rdx = config.rdx;                                         \
+  int64_t const n_shots = config.n_shots;                                    \
+  int64_t const nz = config.nz;                                              \
+  int64_t const ny = config.ny;                                              \
+  int64_t const nx = config.nx;                                              \
+  int64_t const shot_numel = config.shot_numel;                              \
+  int64_t const n_sources_per_shot = config.n_sources_per_shot;              \
+  int64_t const n_receivers_per_shot = config.n_receivers_per_shot;          \
+  int64_t const pml_z0 = config.pml_z0;                                      \
+  int64_t const pml_y0 = config.pml_y0;                                      \
+  int64_t const pml_x0 = config.pml_x0;                                      \
+  int64_t const pml_z1 = config.pml_z1;                                      \
+  int64_t const pml_y1 = config.pml_y1;                                      \
+  int64_t const pml_x1 = config.pml_x1;                                      \
+  bool const ca_batched = config.ca_batched;                                 \
+  bool const cb_batched = config.cb_batched;                                 \
+  bool const cq_batched = config.cq_batched;                                 \
+  bool const compact_cpml_states = config.compact_cpml_states
 
 template <typename T>
 __device__ __forceinline__ void atomic_add_tide(T *addr, T val) {
-  if constexpr (std::is_same<T, double>::value) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
-    atomicAdd(addr, val);
-#else
-    unsigned long long int *address_as_ull = (unsigned long long int *)addr;
-    unsigned long long int old = *address_as_ull;
-    unsigned long long int assumed;
-    do {
-      assumed = old;
-      old = atomicCAS(
-          address_as_ull,
-          assumed,
-          __double_as_longlong(val + __longlong_as_double(assumed)));
-    } while (assumed != old);
-#endif
-  } else {
-    static_assert(std::is_same<T, float>::value,
-                  "atomic_add_tide only supports float/double");
-    atomicAdd(addr, val);
-  }
+  atomicAdd(addr, val);
 }
 
 template <typename SnapshotT>
@@ -180,10 +154,144 @@ __device__ __forceinline__ TIDE_DTYPE decode_snapshot<__nv_bfloat16>(
   return static_cast<TIDE_DTYPE>(__bfloat162float(value));
 }
 
+__global__ void prepare_material_kernel(
+    TIDE_DTYPE const *__restrict const epsilon,
+    TIDE_DTYPE const *__restrict const sigma,
+    TIDE_DTYPE const *__restrict const mu,
+    TIDE_DTYPE *__restrict const ca,
+    TIDE_DTYPE *__restrict const cb,
+    TIDE_DTYPE *__restrict const cq,
+    TIDE_DTYPE const dt,
+    int64_t const numel) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= numel) {
+    return;
+  }
+  TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+  TIDE_DTYPE const denominator =
+      epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+  ca[i] = (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+  cb[i] = dt / denominator;
+  cq[i] = dt / (kMu0 * mu[i]);
+}
+
+__global__ void prepare_born_material_kernel(
+    TIDE_DTYPE const *__restrict const epsilon,
+    TIDE_DTYPE const *__restrict const sigma,
+    TIDE_DTYPE const *__restrict const mu,
+    TIDE_DTYPE const *__restrict const depsilon,
+    TIDE_DTYPE const *__restrict const dsigma,
+    TIDE_DTYPE *__restrict const ca,
+    TIDE_DTYPE *__restrict const cb,
+    TIDE_DTYPE *__restrict const cq,
+    TIDE_DTYPE *__restrict const dca,
+    TIDE_DTYPE *__restrict const dcb,
+    TIDE_DTYPE const dt,
+    int64_t const numel) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= numel) {
+    return;
+  }
+  TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+  TIDE_DTYPE const denominator =
+      epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+  TIDE_DTYPE const ca_value =
+      (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+  TIDE_DTYPE const cb_value = dt / denominator;
+  ca[i] = ca_value;
+  cb[i] = cb_value;
+  cq[i] = dt / (kMu0 * mu[i]);
+  TIDE_DTYPE const cb_sq = cb_value * cb_value;
+  dca[i] = ((TIDE_DTYPE)1 - ca_value) * cb_value / dt * kEp0 *
+               depsilon[i] -
+           (TIDE_DTYPE)0.5 * ((TIDE_DTYPE)1 + ca_value) * cb_value *
+               dsigma[i];
+  dcb[i] = -cb_sq / dt * kEp0 * depsilon[i] -
+           (TIDE_DTYPE)0.5 * cb_sq * dsigma[i];
+}
+
+__global__ void prepare_source_kernel(
+    TIDE_DTYPE const *__restrict const source,
+    TIDE_DTYPE const *__restrict const cb,
+    int64_t const *__restrict const sources_i,
+    TIDE_DTYPE *__restrict const f,
+    TIDE_DTYPE const source_coeff,
+    int64_t const sample_count,
+    int64_t const n_shots_h,
+    int64_t const n_sources_h,
+    int64_t const model_numel,
+    bool const cb_batched_h) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= sample_count) {
+    return;
+  }
+  int64_t const shot = (i / n_sources_h) % n_shots_h;
+  int64_t const source_idx = i % n_sources_h;
+  int64_t const model_idx = sources_i[shot * n_sources_h + source_idx];
+  if (model_idx < 0 || model_idx >= model_numel) {
+    f[i] = (TIDE_DTYPE)0;
+    return;
+  }
+  int64_t const cb_idx = (cb_batched_h ? shot * model_numel : 0) + model_idx;
+  f[i] = source[i] * cb[cb_idx] * source_coeff;
+}
+
+__global__ void source_vjp_kernel(
+    TIDE_DTYPE const *__restrict const source,
+    TIDE_DTYPE const *__restrict const cb,
+    int64_t const *__restrict const sources_i,
+    TIDE_DTYPE const *__restrict const grad_f,
+    TIDE_DTYPE *__restrict const grad_source,
+    TIDE_DTYPE *__restrict const grad_epsilon,
+    TIDE_DTYPE *__restrict const grad_sigma,
+    TIDE_DTYPE const source_coeff,
+    TIDE_DTYPE const dt,
+    int64_t const sample_count,
+    int64_t const n_shots_h,
+    int64_t const n_sources_h,
+    int64_t const model_numel,
+    bool const cb_batched_h,
+    bool const epsilon_requires_grad,
+    bool const sigma_requires_grad) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= sample_count) {
+    return;
+  }
+  int64_t const shot = (i / n_sources_h) % n_shots_h;
+  int64_t const source_idx = i % n_sources_h;
+  int64_t const model_idx = sources_i[shot * n_sources_h + source_idx];
+  if (model_idx < 0 || model_idx >= model_numel) {
+    if (grad_source != nullptr) {
+      grad_source[i] = (TIDE_DTYPE)0;
+    }
+    return;
+  }
+  int64_t const output_idx =
+      (cb_batched_h ? shot * model_numel : 0) + model_idx;
+  TIDE_DTYPE const cb_value = cb[output_idx];
+  TIDE_DTYPE const adjoint = grad_f[i];
+  if (grad_source != nullptr) {
+    grad_source[i] = adjoint * cb_value * source_coeff;
+  }
+  TIDE_DTYPE const common =
+      adjoint * source[i] * source_coeff * cb_value * cb_value;
+  if (epsilon_requires_grad && grad_epsilon != nullptr) {
+    atomic_add_tide(grad_epsilon + output_idx, -common * kEp0 / dt);
+  }
+  if (sigma_requires_grad && grad_sigma != nullptr) {
+    atomic_add_tide(grad_sigma + output_idx, -(TIDE_DTYPE)0.5 * common);
+  }
+}
+
 __global__ void add_sources_component(
     TIDE_DTYPE *__restrict const field,
     TIDE_DTYPE const *__restrict const f,
-    int64_t const *__restrict const sources_i) {
+    int64_t const *__restrict const sources_i, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * n_sources_per_shot;
   if (idx >= total) {
@@ -199,7 +307,9 @@ __global__ void add_sources_component(
 __global__ void record_receivers_component(
     TIDE_DTYPE *__restrict const r,
     TIDE_DTYPE const *__restrict const field,
-    int64_t const *__restrict const receivers_i) {
+    int64_t const *__restrict const receivers_i,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * n_receivers_per_shot;
   if (idx >= total) {
@@ -213,6 +323,7 @@ __global__ void record_receivers_component(
     r[idx] = (TIDE_DTYPE)0;
   }
 }
+
 
 template <typename T>
 __host__ __device__ __forceinline__ T tide_min(T a, T b) {
@@ -230,16 +341,23 @@ struct LinearCellIndex3D {
   int nx_i;
 };
 
+template <bool SingleShot = false>
 __device__ __forceinline__ LinearCellIndex3D decode_linear_cell_index_3d(
-    int64_t const linear_idx) {
+    int64_t const linear_idx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   LinearCellIndex3D idx{};
   idx.nz_i = static_cast<int>(nz);
   idx.ny_i = static_cast<int>(ny);
   idx.nx_i = static_cast<int>(nx);
-  int64_t const shot_idx64 = linear_idx / shot_numel;
-  int64_t const j64 = linear_idx - shot_idx64 * shot_numel;
-  idx.shot_idx = static_cast<int>(shot_idx64);
-  idx.j = static_cast<int>(j64);
+  if constexpr (SingleShot) {
+    idx.shot_idx = 0;
+    idx.j = static_cast<int>(linear_idx);
+  } else {
+    int64_t const shot_idx64 = linear_idx / shot_numel;
+    int64_t const j64 = linear_idx - shot_idx64 * shot_numel;
+    idx.shot_idx = static_cast<int>(shot_idx64);
+    idx.j = static_cast<int>(j64);
+  }
   int const yz_stride = idx.ny_i * idx.nx_i;
   idx.z = idx.j / yz_stride;
   int const rem = idx.j - idx.z * yz_stride;
@@ -248,43 +366,163 @@ __device__ __forceinline__ LinearCellIndex3D decode_linear_cell_index_3d(
   return idx;
 }
 
+template <bool SingleShot = false>
 __device__ __forceinline__ bool current_cell_index_3d(
-    LinearCellIndex3D *const idx, int64_t *const linear_idx) {
-  if (gridDim.y == 1 && gridDim.z == 1) {
-    int64_t const i =
-        (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-    int64_t const total = n_shots * shot_numel;
-    if (i >= total) {
-      return false;
-    }
-    *idx = decode_linear_cell_index_3d(i);
-    *linear_idx = i;
-    return true;
-  }
-
-  int const nx_i = static_cast<int>(nx);
-  int const ny_i = static_cast<int>(ny);
-  int const nz_i = static_cast<int>(nz);
-  int const n_shots_i = static_cast<int>(n_shots);
-  int shot_idx = 0;
-  int block_z = blockIdx.z;
-  if (n_shots_i != 1) {
-    int const blocks_z_per_shot = gridDim.z / n_shots_i;
-    if (blocks_z_per_shot <= 0) {
-      return false;
-    }
-    shot_idx = blockIdx.z / blocks_z_per_shot;
-    block_z = blockIdx.z - shot_idx * blocks_z_per_shot;
-  }
-  int const x = blockIdx.x * blockDim.x + threadIdx.x;
-  int const y = blockIdx.y * blockDim.y + threadIdx.y;
-  int const z = block_z * blockDim.z + threadIdx.z;
-  if (shot_idx >= n_shots_i || z >= nz_i || y >= ny_i || x >= nx_i) {
+    LinearCellIndex3D *const idx, int64_t *const linear_idx,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  int64_t const total = SingleShot ? shot_numel : n_shots * shot_numel;
+  if (i >= total) {
     return false;
+  }
+  *idx = decode_linear_cell_index_3d<SingleShot>(i, config);
+  *linear_idx = i;
+  return true;
+}
+
+template <bool SingleShot>
+__device__ __forceinline__ int64_t coefficient_cell_index_3d(
+    bool const batched, int64_t const i, int const j) {
+  // A single shot makes global field index i equal shot-local index j.
+  if constexpr (SingleShot) {
+    return i;
+  }
+  return batched ? i : static_cast<int64_t>(j);
+}
+__device__ __forceinline__ bool is_active_cell_3d(LinearCellIndex3D const &idx) {
+  return idx.z >= FD_PAD && idx.z < idx.nz_i - FD_PAD + 1 && idx.y >= FD_PAD &&
+         idx.y < idx.ny_i - FD_PAD + 1 && idx.x >= FD_PAD &&
+         idx.x < idx.nx_i - FD_PAD + 1;
+}
+
+template <bool HalfGrid>
+__device__ __forceinline__ int pml_shell_coordinate_3d(
+    int const ordinal, int const low, int const high) {
+  int const low_count = low - FD_PAD;
+  if (ordinal < low_count) {
+    return FD_PAD + ordinal;
+  }
+  int const high_start = HalfGrid ? high - 1 : high;
+  return high_start + ordinal - low_count;
+}
+
+template <bool HalfGrid>
+__device__ __forceinline__ int pml_interior_coordinate_3d(
+    int const ordinal, int const extent, int const low, int const high) {
+  if constexpr (!HalfGrid) {
+    return low + ordinal;
+  }
+  int const centered_count = high - low - 1;
+  return ordinal < centered_count ? low + ordinal : extent - FD_PAD;
+}
+
+template <bool HalfGrid>
+__device__ __forceinline__ bool is_pml_shell_axis_3d(
+    int const coordinate, int const extent, int const low, int const high) {
+  if constexpr (!HalfGrid) {
+    return coordinate < low || coordinate >= high;
+  }
+  return coordinate < low ||
+         (coordinate >= high - 1 && coordinate < extent - FD_PAD);
+}
+
+// Maps a dense 1D launch onto the unique union of the z, y, and x PML faces.
+// Later segments exclude earlier axes, so edge and corner cells are emitted once.
+template <bool HalfGrid, bool SingleShot = false>
+__device__ __forceinline__ bool current_pml_shell_cell_3d(
+    LinearCellIndex3D *const idx, int64_t *const linear_idx,
+    bool *const update_z, bool *const update_y, bool *const update_x,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
+  int const nz_i = static_cast<int>(nz);
+  int const ny_i = static_cast<int>(ny);
+  int const nx_i = static_cast<int>(nx);
+  int const z0 = static_cast<int>(pml_z0);
+  int const y0 = static_cast<int>(pml_y0);
+  int const x0 = static_cast<int>(pml_x0);
+  int const z1 = static_cast<int>(pml_z1);
+  int const y1 = static_cast<int>(pml_y1);
+  int const x1 = static_cast<int>(pml_x1);
+  int const active_z = nz_i - 2 * FD_PAD + 1;
+  int const active_y = ny_i - 2 * FD_PAD + 1;
+  int const active_x = nx_i - 2 * FD_PAD + 1;
+  int const interior_z = z1 - z0;
+  int const interior_y = y1 - y0;
+  int const interior_x = x1 - x0;
+  int const shell_z = active_z - interior_z;
+  int const shell_y = active_y - interior_y;
+  int const shell_x = active_x - interior_x;
+  int64_t const z_segment =
+      (int64_t)shell_z * active_y * active_x;
+  int64_t const y_segment =
+      (int64_t)interior_z * shell_y * active_x;
+  int64_t const x_segment =
+      (int64_t)interior_z * interior_y * shell_x;
+  int64_t const shell_per_shot = z_segment + y_segment + x_segment;
+  int64_t const thread =
+      (int64_t)blockIdx.x * blockDim.x + (int64_t)threadIdx.x;
+  int shot;
+  int64_t local;
+  if constexpr (SingleShot) {
+    if (shell_per_shot <= 0 || thread >= shell_per_shot) {
+      return false;
+    }
+    shot = 0;
+    local = thread;
+  } else {
+    int64_t const total = n_shots * shell_per_shot;
+    if (shell_per_shot <= 0 || thread >= total) {
+      return false;
+    }
+    shot = static_cast<int>(thread / shell_per_shot);
+    local = thread - (int64_t)shot * shell_per_shot;
+  }
+  int z;
+  int y;
+  int x;
+  if (local < z_segment) {
+    int const x_ordinal = static_cast<int>(local % active_x);
+    local /= active_x;
+    int const y_ordinal = static_cast<int>(local % active_y);
+    int const z_ordinal = static_cast<int>(local / active_y);
+    z = pml_shell_coordinate_3d<HalfGrid>(z_ordinal, z0, z1);
+    y = FD_PAD + y_ordinal;
+    x = FD_PAD + x_ordinal;
+    *update_z = true;
+    *update_y = is_pml_shell_axis_3d<HalfGrid>(y, ny_i, y0, y1);
+    *update_x = is_pml_shell_axis_3d<HalfGrid>(x, nx_i, x0, x1);
+  } else if ((local -= z_segment) < y_segment) {
+    int const x_ordinal = static_cast<int>(local % active_x);
+    local /= active_x;
+    int const y_ordinal = static_cast<int>(local % shell_y);
+    int const z_ordinal = static_cast<int>(local / shell_y);
+    z = pml_interior_coordinate_3d<HalfGrid>(
+        z_ordinal, nz_i, z0, z1);
+    y = pml_shell_coordinate_3d<HalfGrid>(y_ordinal, y0, y1);
+    x = FD_PAD + x_ordinal;
+    *update_z = false;
+    *update_y = true;
+    *update_x = is_pml_shell_axis_3d<HalfGrid>(x, nx_i, x0, x1);
+  } else {
+    local -= y_segment;
+    int const x_ordinal = static_cast<int>(local % shell_x);
+    local /= shell_x;
+    int const y_ordinal = static_cast<int>(local % interior_y);
+    int const z_ordinal = static_cast<int>(local / interior_y);
+    z = pml_interior_coordinate_3d<HalfGrid>(
+        z_ordinal, nz_i, z0, z1);
+    y = pml_interior_coordinate_3d<HalfGrid>(
+        y_ordinal, ny_i, y0, y1);
+    x = pml_shell_coordinate_3d<HalfGrid>(x_ordinal, x0, x1);
+    *update_z = false;
+    *update_y = false;
+    *update_x = true;
   }
 
   int const j = (z * ny_i + y) * nx_i + x;
-  idx->shot_idx = shot_idx;
+  idx->shot_idx = shot;
   idx->j = j;
   idx->z = z;
   idx->y = y;
@@ -292,16 +530,8 @@ __device__ __forceinline__ bool current_cell_index_3d(
   idx->nz_i = nz_i;
   idx->ny_i = ny_i;
   idx->nx_i = nx_i;
-  *linear_idx = (int64_t)shot_idx * (int64_t)nz_i * (int64_t)ny_i *
-                    (int64_t)nx_i +
-                (int64_t)j;
+  *linear_idx = (int64_t)shot * shot_numel + j;
   return true;
-}
-
-__device__ __forceinline__ bool is_active_cell_3d(LinearCellIndex3D const &idx) {
-  return idx.z >= FD_PAD && idx.z < idx.nz_i - FD_PAD + 1 && idx.y >= FD_PAD &&
-         idx.y < idx.ny_i - FD_PAD + 1 && idx.x >= FD_PAD &&
-         idx.x < idx.nx_i - FD_PAD + 1;
 }
 
 __device__ __forceinline__ int compact_axis_coordinate(
@@ -316,7 +546,8 @@ __device__ __forceinline__ int compact_axis_coordinate(
 template <int Axis>
 __device__ __forceinline__ int64_t compact_state_index_3d_axis(
     int const shot, int const z, int const y, int const x, int const nz_i,
-    int const ny_i, int const nx_i) {
+    int const ny_i, int const nx_i, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   static_assert(Axis >= 0 && Axis < 3, "invalid compact state axis");
   if (!compact_cpml_states) {
     return ((int64_t)shot * nz_i + z) * ny_i * nx_i + (int64_t)y * nx_i + x;
@@ -349,18 +580,24 @@ __device__ __forceinline__ int64_t compact_state_index_3d_axis(
 }
 
 __device__ __forceinline__ int64_t compact_state_index_3d(
-    int const shot, int const z, int const y, int const x, int const axis) {
+    int const shot, int const z, int const y, int const x, int const axis,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int const nz_i = static_cast<int>(nz);
   int const ny_i = static_cast<int>(ny);
   int const nx_i = static_cast<int>(nx);
   if (axis == 0) {
-    return compact_state_index_3d_axis<0>(shot, z, y, x, nz_i, ny_i, nx_i);
+    return compact_state_index_3d_axis<0>(shot, z, y, x, nz_i, ny_i, nx_i,
+                                          config);
   }
   if (axis == 1) {
-    return compact_state_index_3d_axis<1>(shot, z, y, x, nz_i, ny_i, nx_i);
+    return compact_state_index_3d_axis<1>(shot, z, y, x, nz_i, ny_i, nx_i,
+                                          config);
   }
-  return compact_state_index_3d_axis<2>(shot, z, y, x, nz_i, ny_i, nx_i);
+  return compact_state_index_3d_axis<2>(shot, z, y, x, nz_i, ny_i, nx_i,
+                                        config);
 }
+
 
 __global__ void forward_kernel_h(
     TIDE_DTYPE const *__restrict const cq,
@@ -384,106 +621,87 @@ __global__ void forward_kernel_h(
     TIDE_DTYPE const *__restrict const bxh,
     TIDE_DTYPE const *__restrict const kzh,
     TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  if (!current_cell_index_3d(&idx, &i, config)) {
     return;
   }
-
   int const j = idx.j;
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
-
   if (!is_active_cell_3d(idx)) {
     return;
   }
-
 #define EX_L(dz, dy, dx) EX(dz, dy, dx)
 #define EY_L(dz, dy, dx) EY(dz, dy, dx)
 #define EZ_L(dz, dy, dx) EZ(dz, dy, dx)
-
   TIDE_DTYPE const cq_val = cq_batched ? cq[i] : cq[j];
-
-
   TIDE_DTYPE dEy_dz_pml = 0;
   TIDE_DTYPE dEz_dy_pml = 0;
   TIDE_DTYPE dEz_dx_pml = 0;
   TIDE_DTYPE dEx_dz_pml = 0;
   TIDE_DTYPE dEx_dy_pml = 0;
   TIDE_DTYPE dEy_dx_pml = 0;
-
   if (z < idx.nz_i - FD_PAD) {
     TIDE_DTYPE dEy_dz = DIFFZH1(EY_L);
     TIDE_DTYPE dEx_dz = DIFFZH1(EX_L);
-    if ((z < static_cast<int>(pml_z0)) ||
-        (z >= tide_max(static_cast<int>(pml_z0),
-                       static_cast<int>(pml_z1) - 1))) {
+    if (z < static_cast<int>(pml_z0) ||
+        z >= tide_max(static_cast<int>(pml_z0),
+                      static_cast<int>(pml_z1) - 1)) {
       int64_t const mz =
-          compact_state_index_3d(idx.shot_idx, z, y, x, 0);
-      TIDE_DTYPE const a = azh[z];
-      TIDE_DTYPE const b = bzh[z];
-      TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / kzh[z];
-      TIDE_DTYPE const next_ey = b * m_ey_z[mz] + a * dEy_dz;
-      TIDE_DTYPE const next_ex = b * m_ex_z[mz] + a * dEx_dz;
+          compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
+      TIDE_DTYPE const next_ey = bzh[z] * m_ey_z[mz] + azh[z] * dEy_dz;
+      TIDE_DTYPE const next_ex = bzh[z] * m_ex_z[mz] + azh[z] * dEx_dz;
       m_ey_z[mz] = next_ey;
       m_ex_z[mz] = next_ex;
-      dEy_dz = dEy_dz * inv_k + next_ey;
-      dEx_dz = dEx_dz * inv_k + next_ex;
+      dEy_dz = dEy_dz / kzh[z] + next_ey;
+      dEx_dz = dEx_dz / kzh[z] + next_ex;
     }
     dEy_dz_pml = dEy_dz;
     dEx_dz_pml = dEx_dz;
   }
-
   if (y < idx.ny_i - FD_PAD) {
     TIDE_DTYPE dEz_dy = DIFFYH1(EZ_L);
     TIDE_DTYPE dEx_dy = DIFFYH1(EX_L);
-    if ((y < static_cast<int>(pml_y0)) ||
-        (y >= tide_max(static_cast<int>(pml_y0),
-                       static_cast<int>(pml_y1) - 1))) {
+    if (y < static_cast<int>(pml_y0) ||
+        y >= tide_max(static_cast<int>(pml_y0),
+                      static_cast<int>(pml_y1) - 1)) {
       int64_t const my =
-          compact_state_index_3d(idx.shot_idx, z, y, x, 1);
-      TIDE_DTYPE const a = ayh[y];
-      TIDE_DTYPE const b = byh[y];
-      TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / kyh[y];
-      TIDE_DTYPE const next_ez = b * m_ez_y[my] + a * dEz_dy;
-      TIDE_DTYPE const next_ex = b * m_ex_y[my] + a * dEx_dy;
+          compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
+      TIDE_DTYPE const next_ez = byh[y] * m_ez_y[my] + ayh[y] * dEz_dy;
+      TIDE_DTYPE const next_ex = byh[y] * m_ex_y[my] + ayh[y] * dEx_dy;
       m_ez_y[my] = next_ez;
       m_ex_y[my] = next_ex;
-      dEz_dy = dEz_dy * inv_k + next_ez;
-      dEx_dy = dEx_dy * inv_k + next_ex;
+      dEz_dy = dEz_dy / kyh[y] + next_ez;
+      dEx_dy = dEx_dy / kyh[y] + next_ex;
     }
     dEz_dy_pml = dEz_dy;
     dEx_dy_pml = dEx_dy;
   }
-
   if (x < idx.nx_i - FD_PAD) {
     TIDE_DTYPE dEz_dx = DIFFXH1(EZ_L);
     TIDE_DTYPE dEy_dx = DIFFXH1(EY_L);
-    if ((x < static_cast<int>(pml_x0)) ||
-        (x >= tide_max(static_cast<int>(pml_x0),
-                       static_cast<int>(pml_x1) - 1))) {
+    if (x < static_cast<int>(pml_x0) ||
+        x >= tide_max(static_cast<int>(pml_x0),
+                      static_cast<int>(pml_x1) - 1)) {
       int64_t const mx =
-          compact_state_index_3d(idx.shot_idx, z, y, x, 2);
-      TIDE_DTYPE const a = axh[x];
-      TIDE_DTYPE const b = bxh[x];
-      TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / kxh[x];
-      TIDE_DTYPE const next_ez = b * m_ez_x[mx] + a * dEz_dx;
-      TIDE_DTYPE const next_ey = b * m_ey_x[mx] + a * dEy_dx;
+          compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
+      TIDE_DTYPE const next_ez = bxh[x] * m_ez_x[mx] + axh[x] * dEz_dx;
+      TIDE_DTYPE const next_ey = bxh[x] * m_ey_x[mx] + axh[x] * dEy_dx;
       m_ez_x[mx] = next_ez;
       m_ey_x[mx] = next_ey;
-      dEz_dx = dEz_dx * inv_k + next_ez;
-      dEy_dx = dEy_dx * inv_k + next_ey;
+      dEz_dx = dEz_dx / kxh[x] + next_ez;
+      dEy_dx = dEy_dx / kxh[x] + next_ey;
     }
     dEz_dx_pml = dEz_dx;
     dEy_dx_pml = dEy_dx;
   }
-
-  hx[i] -= cq_val * (dEy_dz_pml - dEz_dy_pml);
-  hy[i] -= cq_val * (dEz_dx_pml - dEx_dz_pml);
-  hz[i] -= cq_val * (dEx_dy_pml - dEy_dx_pml);
-
+  hx[i] = hx[i] - cq_val * (dEy_dz_pml - dEz_dy_pml);
+  hy[i] = hy[i] - cq_val * (dEz_dx_pml - dEx_dz_pml);
+  hz[i] = hz[i] - cq_val * (dEx_dy_pml - dEy_dx_pml);
 #undef EX_L
 #undef EY_L
 #undef EZ_L
@@ -512,10 +730,11 @@ __global__ void forward_kernel_e(
     TIDE_DTYPE const *__restrict const bx,
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
-    TIDE_DTYPE const *__restrict const kx) {
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  if (!current_cell_index_3d(&idx, &i, config)) {
     return;
   }
 
@@ -534,8 +753,6 @@ __global__ void forward_kernel_e(
 
   TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];
   TIDE_DTYPE const cb_val = cb_batched ? cb[i] : cb[j];
-
-
   TIDE_DTYPE dHy_dz = DIFFZ1(HY_L);
   TIDE_DTYPE dHz_dy = DIFFY1(HZ_L);
   TIDE_DTYPE dHz_dx = DIFFX1(HZ_L);
@@ -546,7 +763,7 @@ __global__ void forward_kernel_e(
   if ((z < static_cast<int>(pml_z0)) ||
       (z >= static_cast<int>(pml_z1))) {
     int64_t const mz =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 0);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
     TIDE_DTYPE const a = az[z];
     TIDE_DTYPE const b = bz[z];
     TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / kz[z];
@@ -561,7 +778,7 @@ __global__ void forward_kernel_e(
   if ((y < static_cast<int>(pml_y0)) ||
       (y >= static_cast<int>(pml_y1))) {
     int64_t const my =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 1);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
     TIDE_DTYPE const a = ay[y];
     TIDE_DTYPE const b = by[y];
     TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / ky[y];
@@ -576,7 +793,7 @@ __global__ void forward_kernel_e(
   if ((x < static_cast<int>(pml_x0)) ||
       (x >= static_cast<int>(pml_x1))) {
     int64_t const mx =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 2);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
     TIDE_DTYPE const a = ax[x];
     TIDE_DTYPE const b = bx[x];
     TIDE_DTYPE const inv_k = static_cast<TIDE_DTYPE>(1) / kx[x];
@@ -630,10 +847,11 @@ __global__ void forward_kernel_e_debye(
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kx,
-    int64_t const n_poles) {
+    int64_t const n_poles, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  if (!current_cell_index_3d(&idx, &i, config)) {
     return;
   }
 
@@ -672,7 +890,7 @@ __global__ void forward_kernel_e_debye(
 
   if (pml_z_v) {
     int64_t const mz =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 0);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
     m_hy_z[mz] = bz[z] * m_hy_z[mz] + az[z] * dHy_dz;
     dHy_dz = dHy_dz / kz[z] + m_hy_z[mz];
 
@@ -682,7 +900,7 @@ __global__ void forward_kernel_e_debye(
 
   if (pml_y_v) {
     int64_t const my =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 1);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
     m_hz_y[my] = by[y] * m_hz_y[my] + ay[y] * dHz_dy;
     dHz_dy = dHz_dy / ky[y] + m_hz_y[my];
 
@@ -692,7 +910,7 @@ __global__ void forward_kernel_e_debye(
 
   if (pml_x_v) {
     int64_t const mx =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 2);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
     m_hz_x[mx] = bx[x] * m_hz_x[mx] + ax[x] * dHz_dx;
     dHz_dx = dHz_dx / kx[x] + m_hz_x[mx];
 
@@ -733,7 +951,8 @@ __global__ void update_polarization_debye_3d(
     TIDE_DTYPE const *__restrict const debye_a,
     TIDE_DTYPE const *__restrict const debye_b,
     TIDE_DTYPE *__restrict const polarization,
-    int64_t const n_poles) {
+    int64_t const n_poles, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * n_poles * shot_numel;
   if (i >= total) {
@@ -782,11 +1001,13 @@ __global__ void forward_kernel_e_with_storage(
     SnapshotT *__restrict const curl_x_store,
     SnapshotT *__restrict const curl_y_store,
     SnapshotT *__restrict const curl_z_store,
-    bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const epsilon_requires_grad,
+    bool const sigma_requires_grad,
+    TIDE_DTYPE const dt_h, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  if (!current_cell_index_3d(&idx, &i, config)) {
     return;
   }
 
@@ -817,7 +1038,7 @@ __global__ void forward_kernel_e_with_storage(
   if ((z < static_cast<int>(pml_z0)) ||
       (z >= static_cast<int>(pml_z1))) {
     int64_t const mz =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 0);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
     m_hy_z[mz] = bz[z] * m_hy_z[mz] + az[z] * dHy_dz;
     dHy_dz = dHy_dz / kz[z] + m_hy_z[mz];
     m_hx_z[mz] = bz[z] * m_hx_z[mz] + az[z] * dHx_dz;
@@ -826,7 +1047,7 @@ __global__ void forward_kernel_e_with_storage(
   if ((y < static_cast<int>(pml_y0)) ||
       (y >= static_cast<int>(pml_y1))) {
     int64_t const my =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 1);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
     m_hz_y[my] = by[y] * m_hz_y[my] + ay[y] * dHz_dy;
     dHz_dy = dHz_dy / ky[y] + m_hz_y[my];
     m_hx_y[my] = by[y] * m_hx_y[my] + ay[y] * dHx_dy;
@@ -835,7 +1056,7 @@ __global__ void forward_kernel_e_with_storage(
   if ((x < static_cast<int>(pml_x0)) ||
       (x >= static_cast<int>(pml_x1))) {
     int64_t const mx =
-        compact_state_index_3d(idx.shot_idx, z, y, x, 2);
+        compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
     m_hz_x[mx] = bx[x] * m_hz_x[mx] + ax[x] * dHz_dx;
     dHz_dx = dHz_dx / kx[x] + m_hz_x[mx];
     m_hy_x[mx] = bx[x] * m_hy_x[mx] + ax[x] * dHy_dx;
@@ -846,15 +1067,29 @@ __global__ void forward_kernel_e_with_storage(
   TIDE_DTYPE const curl_y = dHz_dx - dHx_dz;
   TIDE_DTYPE const curl_z = dHx_dy - dHy_dx;
 
-  if (ca_requires_grad && ex_store != nullptr) {
-    ex_store[i] = encode_snapshot<SnapshotT>(ex[i]);
-    ey_store[i] = encode_snapshot<SnapshotT>(ey[i]);
-    ez_store[i] = encode_snapshot<SnapshotT>(ez[i]);
+  if (ex_store != nullptr) {
+    TIDE_DTYPE const epsilon_factor = -kEp0 * cb_val / dt_h;
+    ex_store[i] = encode_snapshot<SnapshotT>(
+        epsilon_factor *
+        ((ca_val - (TIDE_DTYPE)1) * ex[i] + cb_val * curl_x));
+    ey_store[i] = encode_snapshot<SnapshotT>(
+        epsilon_factor *
+        ((ca_val - (TIDE_DTYPE)1) * ey[i] + cb_val * curl_y));
+    ez_store[i] = encode_snapshot<SnapshotT>(
+        epsilon_factor *
+        ((ca_val - (TIDE_DTYPE)1) * ez[i] + cb_val * curl_z));
   }
-  if (cb_requires_grad && curl_x_store != nullptr) {
-    curl_x_store[i] = encode_snapshot<SnapshotT>(curl_x);
-    curl_y_store[i] = encode_snapshot<SnapshotT>(curl_y);
-    curl_z_store[i] = encode_snapshot<SnapshotT>(curl_z);
+  if (curl_x_store != nullptr) {
+    TIDE_DTYPE const sigma_factor = -(TIDE_DTYPE)0.5 * cb_val;
+    curl_x_store[i] = encode_snapshot<SnapshotT>(
+        sigma_factor *
+        (((TIDE_DTYPE)1 + ca_val) * ex[i] + cb_val * curl_x));
+    curl_y_store[i] = encode_snapshot<SnapshotT>(
+        sigma_factor *
+        (((TIDE_DTYPE)1 + ca_val) * ey[i] + cb_val * curl_y));
+    curl_z_store[i] = encode_snapshot<SnapshotT>(
+        sigma_factor *
+        (((TIDE_DTYPE)1 + ca_val) * ez[i] + cb_val * curl_z));
   }
 
   ex[i] = ca_val * ex[i] + cb_val * curl_x;
@@ -866,29 +1101,6 @@ __global__ void forward_kernel_e_with_storage(
 #undef HZ_S
 }
 
-template <typename SnapshotT>
-__global__ void store_final_e_3d(
-    TIDE_DTYPE const *__restrict const ex,
-    TIDE_DTYPE const *__restrict const ey,
-    TIDE_DTYPE const *__restrict const ez,
-    SnapshotT *__restrict const ex_store,
-    SnapshotT *__restrict const ey_store,
-    SnapshotT *__restrict const ez_store) {
-  int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-  int64_t total = n_shots * shot_numel;
-  if (i >= total) {
-    return;
-  }
-
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
-  if (!is_active_cell_3d(idx)) {
-    return;
-  }
-
-  ex_store[i] = encode_snapshot<SnapshotT>(ex[i]);
-  ey_store[i] = encode_snapshot<SnapshotT>(ey[i]);
-  ez_store[i] = encode_snapshot<SnapshotT>(ez[i]);
-}
 
 __global__ void born_forward_kernel_h(
     TIDE_DTYPE const *__restrict const cq,
@@ -912,14 +1124,15 @@ __global__ void born_forward_kernel_h(
     TIDE_DTYPE const *__restrict const bxh,
     TIDE_DTYPE const *__restrict const kzh,
     TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * shot_numel;
   if (i >= total) {
     return;
   }
 
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
+  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i, config);
   int const j = idx.j;
   int const z = idx.z;
   int const y = idx.y;
@@ -1048,14 +1261,15 @@ __global__ void born_forward_kernel_e(
     TIDE_DTYPE const *__restrict const bx,
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
-    TIDE_DTYPE const *__restrict const kx) {
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * shot_numel;
   if (i >= total) {
     return;
   }
 
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
+  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i, config);
   int const j = idx.j;
   int const z = idx.z;
   int const y = idx.y;
@@ -1219,14 +1433,15 @@ __global__ void born_forward_kernel_e_with_storage(
     SnapshotT *__restrict const dcurl_y_store,
     SnapshotT *__restrict const dcurl_z_store,
     bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const cb_requires_grad, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * shot_numel;
   if (i >= total) {
     return;
   }
 
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
+  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i, config);
   int const j = idx.j;
   int const z = idx.z;
   int const y = idx.y;
@@ -1363,7 +1578,9 @@ __global__ void born_forward_kernel_e_with_storage(
 __global__ void add_adjoint_receivers_component(
     TIDE_DTYPE *__restrict const field,
     TIDE_DTYPE const *__restrict const grad_r,
-    int64_t const *__restrict const receivers_i) {
+    int64_t const *__restrict const receivers_i,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * n_receivers_per_shot;
   if (idx >= total) {
@@ -1379,7 +1596,8 @@ __global__ void add_adjoint_receivers_component(
 __global__ void record_adjoint_at_sources_component(
     TIDE_DTYPE *__restrict const grad_f,
     TIDE_DTYPE const *__restrict const field,
-    int64_t const *__restrict const sources_i) {
+    int64_t const *__restrict const sources_i, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * n_sources_per_shot;
   if (idx >= total) {
@@ -1417,6 +1635,7 @@ __global__ void record_adjoint_at_sources_component(
 // m_hz_x, m_hx_z, m_hx_y, m_hy_x).  lam_used signs follow the curls:
 //   ex += cb*(+dHy_dz - dHz_dy) ; ey += cb*(+dHz_dx - dHx_dz) ;
 //   ez += cb*(+dHx_dy - dHy_dx)
+template <bool SingleShot>
 __global__ void backward_kernel_e_mem_adj_3d(
     TIDE_DTYPE const *__restrict const cb,
     TIDE_DTYPE const *__restrict const lambda_ex,
@@ -1430,37 +1649,43 @@ __global__ void backward_kernel_e_mem_adj_3d(
     TIDE_DTYPE *__restrict const m_lambda_hy_x,
     TIDE_DTYPE const *__restrict const bz,
     TIDE_DTYPE const *__restrict const by,
-    TIDE_DTYPE const *__restrict const bx) {
+    TIDE_DTYPE const *__restrict const bx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  bool update_z;
+  bool update_y;
+  bool update_x;
+  if (!current_pml_shell_cell_3d<false, SingleShot>(
+          &idx, &i, &update_z, &update_y, &update_x, config)) {
     return;
   }
-  if (!is_active_cell_3d(idx)) {
-    return;
+  int64_t const cb_i =
+      coefficient_cell_index_3d<SingleShot>(cb_batched, i, idx.j);
+  TIDE_DTYPE const cb_val = cb[cb_i];
+  if (update_z) {
+    int64_t const mz =
+        compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 0, config);
+    m_lambda_hy_z[mz] =
+        bz[idx.z] * m_lambda_hy_z[mz] + cb_val * lambda_ex[i];
+    m_lambda_hx_z[mz] =
+        bz[idx.z] * m_lambda_hx_z[mz] - cb_val * lambda_ey[i];
   }
-  int const j = idx.j;
-  int64_t const mz =
-      compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 0);
-  int64_t const my =
-      compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 1);
-  int64_t const mx =
-      compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 2);
-  TIDE_DTYPE const cb_val = cb_batched ? cb[i] : cb[j];
-  TIDE_DTYPE const q_ex = cb_val * lambda_ex[i];
-  TIDE_DTYPE const q_ey = cb_val * lambda_ey[i];
-  TIDE_DTYPE const q_ez = cb_val * lambda_ez[i];
-  if (idx.z < pml_z0 || idx.z >= pml_z1) {
-    m_lambda_hy_z[mz] = bz[idx.z] * m_lambda_hy_z[mz] + q_ex;
-    m_lambda_hx_z[mz] = bz[idx.z] * m_lambda_hx_z[mz] - q_ey;
+  if (update_y) {
+    int64_t const my =
+        compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 1, config);
+    m_lambda_hz_y[my] =
+        by[idx.y] * m_lambda_hz_y[my] - cb_val * lambda_ex[i];
+    m_lambda_hx_y[my] =
+        by[idx.y] * m_lambda_hx_y[my] + cb_val * lambda_ez[i];
   }
-  if (idx.y < pml_y0 || idx.y >= pml_y1) {
-    m_lambda_hz_y[my] = by[idx.y] * m_lambda_hz_y[my] - q_ex;
-    m_lambda_hx_y[my] = by[idx.y] * m_lambda_hx_y[my] + q_ez;
-  }
-  if (idx.x < pml_x0 || idx.x >= pml_x1) {
-    m_lambda_hz_x[mx] = bx[idx.x] * m_lambda_hz_x[mx] + q_ey;
-    m_lambda_hy_x[mx] = bx[idx.x] * m_lambda_hy_x[mx] - q_ez;
+  if (update_x) {
+    int64_t const mx =
+        compact_state_index_3d(idx.shot_idx, idx.z, idx.y, idx.x, 2, config);
+    m_lambda_hz_x[mx] =
+        bx[idx.x] * m_lambda_hz_x[mx] + cb_val * lambda_ey[i];
+    m_lambda_hy_x[mx] =
+        bx[idx.x] * m_lambda_hy_x[mx] - cb_val * lambda_ez[i];
   }
 }
 
@@ -1471,31 +1696,38 @@ __global__ void backward_kernel_e_mem_adj_3d(
 // 0 outside the relevant forward scatter domain (active box, plus the half-cell
 // inner guard for the H-side), so the multi-point adjoint stencils
 // (DIFF*_ADJ) sum only the forward cells whose derivative actually exists.
+// Most neighbors are interior; keep compact-state addressing below the PML
+// branch.
+// Plain is valid only when plain_*_stencil_axis covers every stencil tap.
 
-template <int Axis, bool Negative>
+template <int Axis, bool Negative, bool Plain = false, bool Direct = false>
 __device__ __forceinline__ TIDE_DTYPE raw_e_side(
     TIDE_DTYPE const *coeff, TIDE_DTYPE const *lambda,
     TIDE_DTYPE const *mem, TIDE_DTYPE const *a, TIDE_DTYPE const *b,
-    TIDE_DTYPE const *k, bool batched, int64_t i, int j, int shot, int z, int y,
-    int x, int dz, int dy, int dx, bool advance_memory) {
+    TIDE_DTYPE const *k, int64_t i, int64_t coefficient_i, int shot, int z,
+    int y, int x, int dz, int dy, int dx, bool advance_memory,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int const nz_i = static_cast<int>(nz);
   int const ny_i = static_cast<int>(ny);
   int const nx_i = static_cast<int>(nx);
   int const oz = z + dz, oy = y + dy, ox = x + dx;
-  if (oz < FD_PAD || oz >= nz_i - FD_PAD + 1 || oy < FD_PAD ||
-      oy >= ny_i - FD_PAD + 1 || ox < FD_PAD ||
-      ox >= nx_i - FD_PAD + 1) {
-    return static_cast<TIDE_DTYPE>(0);
+  if constexpr (!Plain) {
+    if (oz < FD_PAD || oz >= nz_i - FD_PAD + 1 || oy < FD_PAD ||
+        oy >= ny_i - FD_PAD + 1 || ox < FD_PAD ||
+        ox >= nx_i - FD_PAD + 1) {
+      return static_cast<TIDE_DTYPE>(0);
+    }
   }
   int64_t const offset =
       (int64_t)dz * ny_i * nx_i + (int64_t)dy * nx_i + dx;
   int64_t const in = i + offset;
-  int64_t const jn = (int64_t)j + offset;
-  int64_t const mi = compact_state_index_3d_axis<Axis>(
-      shot, oz, oy, ox, nz_i, ny_i, nx_i);
-  TIDE_DTYPE q = (batched ? coeff[in] : coeff[jn]) * lambda[in];
+  TIDE_DTYPE q = coeff[coefficient_i + offset] * lambda[in];
   if constexpr (Negative) {
     q = -q;
+  }
+  if constexpr (Plain) {
+    return q;
   }
   int coord;
   bool pml;
@@ -1509,45 +1741,58 @@ __device__ __forceinline__ TIDE_DTYPE raw_e_side(
     coord = ox;
     pml = ox < pml_x0 || ox >= pml_x1;
   }
+  if (!pml) {
+    return q;
+  }
+  if constexpr (Direct) {
+    // The coefficient-direction term has no incoming memory adjoint.
+    return q / k[coord] + a[coord] * q;
+  }
+  int64_t const mi = compact_state_index_3d_axis<Axis>(
+      shot, oz, oy, ox, nz_i, ny_i, nx_i, config);
   TIDE_DTYPE const m_used = advance_memory ? b[coord] * mem[mi] + q : mem[mi];
-  return pml ? (a[coord] * m_used + q / k[coord]) : q;
+  return a[coord] * m_used + q / k[coord];
 }
 
-template <int Axis, bool Negative>
+template <int Axis, bool Negative, bool Plain = false>
 __device__ __forceinline__ TIDE_DTYPE raw_h_side(
     TIDE_DTYPE const *coeff, TIDE_DTYPE const *lambda,
     TIDE_DTYPE const *mem, TIDE_DTYPE const *a, TIDE_DTYPE const *b,
-    TIDE_DTYPE const *k, bool batched, int64_t i, int j, int shot, int z, int y,
-    int x, int dz, int dy, int dx, bool advance_memory, int gate_lim) {
+    TIDE_DTYPE const *k, int64_t i, int64_t coefficient_i, int shot, int z,
+    int y, int x, int dz, int dy, int dx, bool advance_memory, int gate_lim,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int const nz_i = static_cast<int>(nz);
   int const ny_i = static_cast<int>(ny);
   int const nx_i = static_cast<int>(nx);
   int const oz = z + dz, oy = y + dy, ox = x + dx;
-  if (oz < FD_PAD || oz >= nz_i - FD_PAD + 1 || oy < FD_PAD ||
-      oy >= ny_i - FD_PAD + 1 || ox < FD_PAD ||
-      ox >= nx_i - FD_PAD + 1) {
-    return static_cast<TIDE_DTYPE>(0);
-  }
-  if constexpr (Axis == 0) {
-    if (oz >= gate_lim) {
+  if constexpr (!Plain) {
+    if (oz < FD_PAD || oz >= nz_i - FD_PAD + 1 || oy < FD_PAD ||
+        oy >= ny_i - FD_PAD + 1 || ox < FD_PAD ||
+        ox >= nx_i - FD_PAD + 1) {
       return static_cast<TIDE_DTYPE>(0);
     }
-  } else if constexpr (Axis == 1) {
-    if (oy >= gate_lim) {
+    if constexpr (Axis == 0) {
+      if (oz >= gate_lim) {
+        return static_cast<TIDE_DTYPE>(0);
+      }
+    } else if constexpr (Axis == 1) {
+      if (oy >= gate_lim) {
+        return static_cast<TIDE_DTYPE>(0);
+      }
+    } else if (ox >= gate_lim) {
       return static_cast<TIDE_DTYPE>(0);
     }
-  } else if (ox >= gate_lim) {
-    return static_cast<TIDE_DTYPE>(0);
   }
   int64_t const offset =
       (int64_t)dz * ny_i * nx_i + (int64_t)dy * nx_i + dx;
   int64_t const in = i + offset;
-  int64_t const jn = (int64_t)j + offset;
-  int64_t const mi = compact_state_index_3d_axis<Axis>(
-      shot, oz, oy, ox, nz_i, ny_i, nx_i);
-  TIDE_DTYPE q = (batched ? coeff[in] : coeff[jn]) * lambda[in];
+  TIDE_DTYPE q = coeff[coefficient_i + offset] * lambda[in];
   if constexpr (Negative) {
     q = -q;
+  }
+  if constexpr (Plain) {
+    return q;
   }
   int coord;
   bool pml;
@@ -1564,8 +1809,24 @@ __device__ __forceinline__ TIDE_DTYPE raw_h_side(
     int const pml_x1h = pml_x1 > pml_x0 ? pml_x1 - 1 : pml_x0;
     pml = ox < pml_x0 || ox >= pml_x1h;
   }
+  if (!pml) {
+    return q;
+  }
+  int64_t const mi = compact_state_index_3d_axis<Axis>(
+      shot, oz, oy, ox, nz_i, ny_i, nx_i, config);
   TIDE_DTYPE const m_used = advance_memory ? b[coord] * mem[mi] + q : mem[mi];
-  return pml ? (a[coord] * m_used + q / k[coord]) : q;
+  return a[coord] * m_used + q / k[coord];
+}
+__device__ __forceinline__ bool plain_e_stencil_axis(int const coordinate,
+                                                     int const low,
+                                                     int const high) {
+  return coordinate >= low + FD_PAD - 1 && coordinate < high - FD_PAD;
+}
+
+__device__ __forceinline__ bool plain_h_stencil_axis(int const coordinate,
+                                                     int const low,
+                                                     int const high) {
+  return coordinate >= low + FD_PAD && coordinate < high - FD_PAD + 1;
 }
 
 #define RAW_ONE(dz, dy, dx) (static_cast<TIDE_DTYPE>(1.0))
@@ -1573,52 +1834,112 @@ __device__ __forceinline__ TIDE_DTYPE raw_h_side(
 // ey += cb*(+dHz_dx - dHx_dz), ez += cb*(+dHx_dy - dHy_dx).
 #define RAW_HY_Z(dz, dy, dx)                                                  \
   raw_e_side<0, false>(                                                        \
-      cb, lambda_ex, m_lambda_hy_z, az, bz, kz, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ex, m_lambda_hy_z, az, bz, kz, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_HZ_Y(dz, dy, dx)                                                  \
   raw_e_side<1, true>(                                                         \
-      cb, lambda_ex, m_lambda_hz_y, ay, by, ky, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ex, m_lambda_hz_y, ay, by, ky, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_HZ_X(dz, dy, dx)                                                  \
   raw_e_side<2, false>(                                                        \
-      cb, lambda_ey, m_lambda_hz_x, ax, bx, kx, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ey, m_lambda_hz_x, ax, bx, kx, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_HX_Z(dz, dy, dx)                                                  \
   raw_e_side<0, true>(                                                         \
-      cb, lambda_ey, m_lambda_hx_z, az, bz, kz, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ey, m_lambda_hx_z, az, bz, kz, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_HX_Y(dz, dy, dx)                                                  \
   raw_e_side<1, false>(                                                        \
-      cb, lambda_ez, m_lambda_hx_y, ay, by, ky, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ez, m_lambda_hx_y, ay, by, ky, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_HY_X(dz, dy, dx)                                                  \
   raw_e_side<2, true>(                                                         \
-      cb, lambda_ez, m_lambda_hy_x, ax, bx, kx, cb_batched, i, idx.j,          \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory)
+      cb, lambda_ez, m_lambda_hy_x, ax, bx, kx, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
 #define RAW_EYZ(dz, dy, dx)                                                   \
   raw_h_side<0, true>(                                                         \
-      cq, lambda_hx, m_lambda_ey_z, azh, bzh, kzh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD)
+      cq, lambda_hx, m_lambda_ey_z, azh, bzh, kzh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD,   \
+      config)
 #define RAW_EZY(dz, dy, dx)                                                   \
   raw_h_side<1, false>(                                                        \
-      cq, lambda_hx, m_lambda_ez_y, ayh, byh, kyh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD)
+      cq, lambda_hx, m_lambda_ez_y, ayh, byh, kyh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD,   \
+      config)
 #define RAW_EZX(dz, dy, dx)                                                   \
   raw_h_side<2, true>(                                                         \
-      cq, lambda_hy, m_lambda_ez_x, axh, bxh, kxh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD)
+      cq, lambda_hy, m_lambda_ez_x, axh, bxh, kxh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD,   \
+      config)
 #define RAW_EXZ(dz, dy, dx)                                                   \
   raw_h_side<0, false>(                                                        \
-      cq, lambda_hy, m_lambda_ex_z, azh, bzh, kzh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD)
+      cq, lambda_hy, m_lambda_ex_z, azh, bzh, kzh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD,   \
+      config)
 #define RAW_EXY(dz, dy, dx)                                                   \
   raw_h_side<1, true>(                                                         \
-      cq, lambda_hz, m_lambda_ex_y, ayh, byh, kyh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD)
+      cq, lambda_hz, m_lambda_ex_y, ayh, byh, kyh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD,   \
+      config)
 #define RAW_EYX(dz, dy, dx)                                                   \
   raw_h_side<2, false>(                                                        \
-      cq, lambda_hz, m_lambda_ey_x, axh, bxh, kxh, cq_batched, i, idx.j,       \
-      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD)
+      cq, lambda_hz, m_lambda_ey_x, axh, bxh, kxh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD,   \
+      config)
+#define RAW_HY_Z_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<0, false, true>(                                                  \
+      cb, lambda_ex, m_lambda_hy_z, az, bz, kz, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_HZ_Y_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<1, true, true>(                                                   \
+      cb, lambda_ex, m_lambda_hz_y, ay, by, ky, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_HZ_X_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<2, false, true>(                                                  \
+      cb, lambda_ey, m_lambda_hz_x, ax, bx, kx, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_HX_Z_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<0, true, true>(                                                   \
+      cb, lambda_ey, m_lambda_hx_z, az, bz, kz, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_HX_Y_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<1, false, true>(                                                  \
+      cb, lambda_ez, m_lambda_hx_y, ay, by, ky, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_HY_X_PLAIN(dz, dy, dx)                                            \
+  raw_e_side<2, true, true>(                                                   \
+      cb, lambda_ez, m_lambda_hy_x, ax, bx, kx, i, cb_i,                      \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, config)
+#define RAW_EYZ_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<0, true, true>(                                                   \
+      cq, lambda_hx, m_lambda_ey_z, azh, bzh, kzh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD,   \
+      config)
+#define RAW_EZY_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<1, false, true>(                                                  \
+      cq, lambda_hx, m_lambda_ez_y, ayh, byh, kyh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD,   \
+      config)
+#define RAW_EZX_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<2, true, true>(                                                   \
+      cq, lambda_hy, m_lambda_ez_x, axh, bxh, kxh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD,   \
+      config)
+#define RAW_EXZ_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<0, false, true>(                                                  \
+      cq, lambda_hy, m_lambda_ex_z, azh, bzh, kzh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nz - FD_PAD,   \
+      config)
+#define RAW_EXY_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<1, true, true>(                                                   \
+      cq, lambda_hz, m_lambda_ex_y, ayh, byh, kyh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, ny - FD_PAD,   \
+      config)
+#define RAW_EYX_PLAIN(dz, dy, dx)                                             \
+  raw_h_side<2, false, true>(                                                  \
+      cq, lambda_hz, m_lambda_ey_x, axh, bxh, kxh, i, cq_i,                   \
+      idx.shot_idx, z, y, x, (dz), (dy), (dx), advance_memory, nx - FD_PAD,   \
+      config)
 
 // Fused adjoint of the forward E-update. Current memory states are immutable
 // for the launch; next states are written to a disjoint ping-pong buffer.
@@ -1650,21 +1971,22 @@ __global__ void backward_kernel_e_adj_fused_3d(
     TIDE_DTYPE const *__restrict const bx,
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
-    TIDE_DTYPE const *__restrict const kx) {
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d(&idx, &i, config) || !is_active_cell_3d(idx)) {
     return;
   }
-  int const j = idx.j;
+  int64_t const cb_i = coefficient_cell_index_3d<false>(cb_batched, i, idx.j);
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
-  int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0);
-  int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1);
-  int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2);
+  int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
+  int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
+  int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
   bool const advance_memory = true;
-  TIDE_DTYPE const cb_val = cb_batched ? cb[i] : cb[j];
+  TIDE_DTYPE const cb_val = cb[cb_i];
   TIDE_DTYPE const q_ex = cb_val * lambda_ex[i];
   TIDE_DTYPE const q_ey = cb_val * lambda_ey[i];
   TIDE_DTYPE const q_ez = cb_val * lambda_ez[i];
@@ -1694,6 +2016,7 @@ __global__ void backward_kernel_e_adj_fused_3d(
 //   hz -= cq*(dEx_dy - dEy_dx)
 // Uses the lambda_H already updated by the E-adjoint (the half-staggered
 // adjoints at this time step).  Runs before the H-adjoint scatter.
+template <bool SingleShot>
 __global__ void backward_kernel_h_mem_adj_3d(
     TIDE_DTYPE const *__restrict const cq,
     TIDE_DTYPE const *__restrict const lambda_hx,
@@ -1707,38 +2030,38 @@ __global__ void backward_kernel_h_mem_adj_3d(
     TIDE_DTYPE *__restrict const m_lambda_ey_x,
     TIDE_DTYPE const *__restrict const bzh,
     TIDE_DTYPE const *__restrict const byh,
-    TIDE_DTYPE const *__restrict const bxh) {
+    TIDE_DTYPE const *__restrict const bxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i)) {
+  bool update_z;
+  bool update_y;
+  bool update_x;
+  if (!current_pml_shell_cell_3d<true, SingleShot>(
+          &idx, &i, &update_z, &update_y, &update_x, config)) {
     return;
   }
-  if (!is_active_cell_3d(idx)) {
-    return;
-  }
-  int const j = idx.j;
+  int64_t const cq_i =
+      coefficient_cell_index_3d<SingleShot>(cq_batched, i, idx.j);
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
-  int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0);
-  int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1);
-  int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2);
-  int const pml_z1h = pml_z1 > pml_z0 ? pml_z1 - 1 : pml_z0;
-  int const pml_y1h = pml_y1 > pml_y0 ? pml_y1 - 1 : pml_y0;
-  int const pml_x1h = pml_x1 > pml_x0 ? pml_x1 - 1 : pml_x0;
-  bool const pml_z_h = z < pml_z0 || z >= pml_z1h;
-  bool const pml_y_h = y < pml_y0 || y >= pml_y1h;
-  bool const pml_x_h = x < pml_x0 || x >= pml_x1h;
-  TIDE_DTYPE const cq_val = cq_batched ? cq[i] : cq[j];
-  if (z < nz - FD_PAD && pml_z_h) {
+  TIDE_DTYPE const cq_val = cq[cq_i];
+  if (update_z) {
+    int64_t const mz =
+        compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
     m_lambda_ey_z[mz] = bzh[z] * m_lambda_ey_z[mz] - cq_val * lambda_hx[i];
     m_lambda_ex_z[mz] = bzh[z] * m_lambda_ex_z[mz] + cq_val * lambda_hy[i];
   }
-  if (y < ny - FD_PAD && pml_y_h) {
+  if (update_y) {
+    int64_t const my =
+        compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
     m_lambda_ez_y[my] = byh[y] * m_lambda_ez_y[my] + cq_val * lambda_hx[i];
     m_lambda_ex_y[my] = byh[y] * m_lambda_ex_y[my] - cq_val * lambda_hz[i];
   }
-  if (x < nx - FD_PAD && pml_x_h) {
+  if (update_x) {
+    int64_t const mx =
+        compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
     m_lambda_ez_x[mx] = bxh[x] * m_lambda_ez_x[mx] - cq_val * lambda_hy[i];
     m_lambda_ey_x[mx] = bxh[x] * m_lambda_ey_x[mx] + cq_val * lambda_hz[i];
   }
@@ -1774,19 +2097,21 @@ __global__ void backward_kernel_h_adj_fused_3d(
     TIDE_DTYPE const *__restrict const bxh,
     TIDE_DTYPE const *__restrict const kzh,
     TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d(&idx, &i, config) || !is_active_cell_3d(idx)) {
     return;
   }
-  int const j = idx.j;
+  int64_t const ca_i = coefficient_cell_index_3d<false>(ca_batched, i, idx.j);
+  int64_t const cq_i = coefficient_cell_index_3d<false>(cq_batched, i, idx.j);
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
-  int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0);
-  int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1);
-  int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2);
+  int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
+  int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
+  int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
   bool const advance_memory = true;
   int const pml_z1h = pml_z1 > pml_z0 ? pml_z1 - 1 : pml_z0;
   int const pml_y1h = pml_y1 > pml_y0 ? pml_y1 - 1 : pml_y0;
@@ -1794,7 +2119,7 @@ __global__ void backward_kernel_h_adj_fused_3d(
   bool const pml_z = z < pml_z0 || z >= pml_z1h;
   bool const pml_y = y < pml_y0 || y >= pml_y1h;
   bool const pml_x = x < pml_x0 || x >= pml_x1h;
-  TIDE_DTYPE const cq_val = cq_batched ? cq[i] : cq[j];
+  TIDE_DTYPE const cq_val = cq[cq_i];
   next_m_lambda_ey_z[mz] =
       z < nz - FD_PAD && pml_z
           ? bzh[z] * m_lambda_ey_z[mz] - cq_val * lambda_hx[i]
@@ -1819,7 +2144,7 @@ __global__ void backward_kernel_h_adj_fused_3d(
       x < nx - FD_PAD && pml_x
           ? bxh[x] * m_lambda_ey_x[mx] + cq_val * lambda_hz[i]
           : static_cast<TIDE_DTYPE>(0);
-  TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];
+  TIDE_DTYPE const ca_val = ca[ca_i];
   lambda_ex[i] = ca_val * lambda_ex[i];
   lambda_ey[i] = ca_val * lambda_ey[i];
   lambda_ez[i] = ca_val * lambda_ez[i];
@@ -1831,6 +2156,7 @@ __global__ void backward_kernel_h_adj_fused_3d(
 // Four-kernel fallback for larger grids.  The memory kernels advance the
 // recurrences first, so these spatial kernels consume the updated states
 // directly and avoid recomputing six neighbouring recurrences per cell.
+template <bool SingleShot>
 __global__ void backward_kernel_e_adj_unfused_3d(
     TIDE_DTYPE const *__restrict const cb,
     TIDE_DTYPE const *__restrict const lambda_ex,
@@ -1853,21 +2179,47 @@ __global__ void backward_kernel_e_adj_unfused_3d(
     TIDE_DTYPE const *__restrict const bx,
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
-    TIDE_DTYPE const *__restrict const kx) {
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d<SingleShot>(&idx, &i, config) ||
+      !is_active_cell_3d(idx)) {
     return;
   }
+  int64_t const cb_i =
+      coefficient_cell_index_3d<SingleShot>(cb_batched, i, idx.j);
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
   bool const advance_memory = false;
-  lambda_hx[i] += DIFFZ1_ADJ(RAW_HX_Z, RAW_ONE) + DIFFY1_ADJ(RAW_HX_Y, RAW_ONE);
-  lambda_hy[i] += DIFFZ1_ADJ(RAW_HY_Z, RAW_ONE) + DIFFX1_ADJ(RAW_HY_X, RAW_ONE);
-  lambda_hz[i] += DIFFY1_ADJ(RAW_HZ_Y, RAW_ONE) + DIFFX1_ADJ(RAW_HZ_X, RAW_ONE);
+  bool const plain_z =
+      plain_e_stencil_axis(z, static_cast<int>(pml_z0),
+                           static_cast<int>(pml_z1));
+  bool const plain_y =
+      plain_e_stencil_axis(y, static_cast<int>(pml_y0),
+                           static_cast<int>(pml_y1));
+  bool const plain_x =
+      plain_e_stencil_axis(x, static_cast<int>(pml_x0),
+                           static_cast<int>(pml_x1));
+  lambda_hx[i] +=
+      (plain_z ? DIFFZ1_ADJ(RAW_HX_Z_PLAIN, RAW_ONE)
+               : DIFFZ1_ADJ(RAW_HX_Z, RAW_ONE)) +
+      (plain_y ? DIFFY1_ADJ(RAW_HX_Y_PLAIN, RAW_ONE)
+               : DIFFY1_ADJ(RAW_HX_Y, RAW_ONE));
+  lambda_hy[i] +=
+      (plain_z ? DIFFZ1_ADJ(RAW_HY_Z_PLAIN, RAW_ONE)
+               : DIFFZ1_ADJ(RAW_HY_Z, RAW_ONE)) +
+      (plain_x ? DIFFX1_ADJ(RAW_HY_X_PLAIN, RAW_ONE)
+               : DIFFX1_ADJ(RAW_HY_X, RAW_ONE));
+  lambda_hz[i] +=
+      (plain_y ? DIFFY1_ADJ(RAW_HZ_Y_PLAIN, RAW_ONE)
+               : DIFFY1_ADJ(RAW_HZ_Y, RAW_ONE)) +
+      (plain_x ? DIFFX1_ADJ(RAW_HZ_X_PLAIN, RAW_ONE)
+               : DIFFX1_ADJ(RAW_HZ_X, RAW_ONE));
 }
 
+template <bool SingleShot, bool FiveBlockLaunch = false>
 __global__ void backward_kernel_h_adj_unfused_3d(
     TIDE_DTYPE const *__restrict const ca,
     TIDE_DTYPE const *__restrict const cq,
@@ -1891,25 +2243,66 @@ __global__ void backward_kernel_h_adj_unfused_3d(
     TIDE_DTYPE const *__restrict const bxh,
     TIDE_DTYPE const *__restrict const kzh,
     TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d<SingleShot>(&idx, &i, config) ||
+      !is_active_cell_3d(idx)) {
     return;
   }
-  int const j = idx.j;
+  int64_t const ca_i =
+      coefficient_cell_index_3d<SingleShot>(ca_batched, i, idx.j);
+  int64_t const cq_i =
+      coefficient_cell_index_3d<SingleShot>(cq_batched, i, idx.j);
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
   bool const advance_memory = false;
-  TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];
+  TIDE_DTYPE const ca_val = ca[ca_i];
   lambda_ex[i] = ca_val * lambda_ex[i];
   lambda_ey[i] = ca_val * lambda_ey[i];
   lambda_ez[i] = ca_val * lambda_ez[i];
-  lambda_ey[i] += DIFFZH1_ADJ(RAW_EYZ, RAW_ONE) + DIFFXH1_ADJ(RAW_EYX, RAW_ONE);
-  lambda_ex[i] += DIFFZH1_ADJ(RAW_EXZ, RAW_ONE) + DIFFYH1_ADJ(RAW_EXY, RAW_ONE);
-  lambda_ez[i] += DIFFYH1_ADJ(RAW_EZY, RAW_ONE) + DIFFXH1_ADJ(RAW_EZX, RAW_ONE);
+  int const pml_z1h = pml_z1 > pml_z0 ? pml_z1 - 1 : pml_z0;
+  int const pml_y1h = pml_y1 > pml_y0 ? pml_y1 - 1 : pml_y0;
+  int const pml_x1h = pml_x1 > pml_x0 ? pml_x1 - 1 : pml_x0;
+  bool const plain_z =
+      plain_h_stencil_axis(z, static_cast<int>(pml_z0), pml_z1h);
+  bool const plain_y =
+      plain_h_stencil_axis(y, static_cast<int>(pml_y0), pml_y1h);
+  bool const plain_x =
+      plain_h_stencil_axis(x, static_cast<int>(pml_x0), pml_x1h);
+  lambda_ey[i] +=
+      (plain_z ? DIFFZH1_ADJ(RAW_EYZ_PLAIN, RAW_ONE)
+               : DIFFZH1_ADJ(RAW_EYZ, RAW_ONE)) +
+      (plain_x ? DIFFXH1_ADJ(RAW_EYX_PLAIN, RAW_ONE)
+               : DIFFXH1_ADJ(RAW_EYX, RAW_ONE));
+  lambda_ex[i] +=
+      (plain_z ? DIFFZH1_ADJ(RAW_EXZ_PLAIN, RAW_ONE)
+               : DIFFZH1_ADJ(RAW_EXZ, RAW_ONE)) +
+      (plain_y ? DIFFYH1_ADJ(RAW_EXY_PLAIN, RAW_ONE)
+               : DIFFYH1_ADJ(RAW_EXY, RAW_ONE));
+  lambda_ez[i] +=
+      (plain_y ? DIFFYH1_ADJ(RAW_EZY_PLAIN, RAW_ONE)
+               : DIFFYH1_ADJ(RAW_EZY, RAW_ONE)) +
+      (plain_x ? DIFFXH1_ADJ(RAW_EZX_PLAIN, RAW_ONE)
+               : DIFFXH1_ADJ(RAW_EZX, RAW_ONE));
 }
+
+#if defined(TIDE_DTYPE_IS_FLOAT) && TIDE_STENCIL == 4
+// Keep generic launches unconstrained; only this 256-thread single-shot
+// instance targets five resident blocks per SM.
+template __global__ __launch_bounds__(256, 5)
+    void backward_kernel_h_adj_unfused_3d<true, true>(
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE *, TIDE_DTYPE *,
+        TIDE_DTYPE *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, TIDE_DTYPE const *, TIDE_DTYPE const *,
+        TIDE_DTYPE const *, EM3DDeviceConfig);
+#endif
 
 struct AdjointMemoryState3D {
   TIDE_DTYPE *ey_z;
@@ -1955,11 +2348,13 @@ struct AdjointFields3D {
     TIDE_DTYPE *const next_m_lambda_hx_z = (next).hx_z;                        \
     TIDE_DTYPE *const next_m_lambda_hx_y = (next).hx_y;                        \
     TIDE_DTYPE *const next_m_lambda_hy_x = (next).hy_x;                        \
-    int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0);       \
-    int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1);       \
-    int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2);       \
+    int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0, config); \
+    int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1, config); \
+    int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2, config); \
     bool const advance_memory = true;                                          \
-    TIDE_DTYPE const cb_val = cb_batched ? cb[i] : cb[j];                      \
+    int64_t const cb_i =                                                        \
+        coefficient_cell_index_3d<false>(cb_batched, i, j);                    \
+    TIDE_DTYPE const cb_val = cb[cb_i];                                         \
     TIDE_DTYPE const q_ex = cb_val * lambda_ex[i];                             \
     TIDE_DTYPE const q_ey = cb_val * lambda_ey[i];                             \
     TIDE_DTYPE const q_ez = cb_val * lambda_ez[i];                             \
@@ -2006,9 +2401,9 @@ struct AdjointFields3D {
     TIDE_DTYPE *const next_m_lambda_ex_z = (next).ex_z;                        \
     TIDE_DTYPE *const next_m_lambda_ex_y = (next).ex_y;                        \
     TIDE_DTYPE *const next_m_lambda_ey_x = (next).ey_x;                        \
-    int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0);       \
-    int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1);       \
-    int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2);       \
+    int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0, config); \
+    int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1, config); \
+    int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2, config); \
     bool const advance_memory = true;                                          \
     int const pml_z1h = pml_z1 > pml_z0 ? pml_z1 - 1 : pml_z0;                \
     int const pml_y1h = pml_y1 > pml_y0 ? pml_y1 - 1 : pml_y0;                \
@@ -2016,7 +2411,9 @@ struct AdjointFields3D {
     bool const pml_z = z < pml_z0 || z >= pml_z1h;                            \
     bool const pml_y = y < pml_y0 || y >= pml_y1h;                            \
     bool const pml_x = x < pml_x0 || x >= pml_x1h;                            \
-    TIDE_DTYPE const cq_val = cq_batched ? cq[i] : cq[j];                      \
+    int64_t const cq_i =                                                        \
+        coefficient_cell_index_3d<false>(cq_batched, i, j);                    \
+    TIDE_DTYPE const cq_val = cq[cq_i];                                         \
     next_m_lambda_ey_z[mz] =                                                   \
         z < nz - FD_PAD && pml_z                                               \
             ? bzh[z] * m_lambda_ey_z[mz] - cq_val * lambda_hx[i]              \
@@ -2041,7 +2438,9 @@ struct AdjointFields3D {
         x < nx - FD_PAD && pml_x                                               \
             ? bxh[x] * m_lambda_ey_x[mx] + cq_val * lambda_hz[i]              \
             : (TIDE_DTYPE)0;                                                   \
-    TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];                      \
+    int64_t const ca_i =                                                        \
+        coefficient_cell_index_3d<false>(ca_batched, i, j);                    \
+    TIDE_DTYPE const ca_val = ca[ca_i];                                         \
     lambda_ex[i] = ca_val * lambda_ex[i];                                      \
     lambda_ey[i] = ca_val * lambda_ey[i];                                      \
     lambda_ez[i] = ca_val * lambda_ez[i];                                      \
@@ -2068,10 +2467,11 @@ __global__ void backward_kernel_e_adj_fused_dual_3d(
     TIDE_DTYPE const *__restrict const bx,
     TIDE_DTYPE const *__restrict const kz,
     TIDE_DTYPE const *__restrict const ky,
-    TIDE_DTYPE const *__restrict const kx) {
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d(&idx, &i, config) || !is_active_cell_3d(idx)) {
     return;
   }
   int const j = idx.j;
@@ -2098,10 +2498,11 @@ __global__ void backward_kernel_h_adj_fused_dual_3d(
     TIDE_DTYPE const *__restrict const bxh,
     TIDE_DTYPE const *__restrict const kzh,
     TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = 0;
   LinearCellIndex3D idx{};
-  if (!current_cell_index_3d(&idx, &i) || !is_active_cell_3d(idx)) {
+  if (!current_cell_index_3d(&idx, &i, config) || !is_active_cell_3d(idx)) {
     return;
   }
   int const j = idx.j;
@@ -2120,8 +2521,9 @@ static inline void swap_adjoint_memory_3d(TIDE_DTYPE *&current,
 }
 
 static inline void launch_backward_step_3d(
-    bool const use_fused, int64_t const blocks_cells,
-    int const threads_cells, cudaStream_t const stream,
+    bool const use_fused, bool const single_shot, int64_t const blocks_cells,
+    int64_t const blocks_memory, int const threads_cells,
+    cudaStream_t const stream, EM3DDeviceConfig const config,
     TIDE_DTYPE const *const ca,
     TIDE_DTYPE const *const cb,
     TIDE_DTYPE const *const cq, TIDE_DTYPE *const lambda_ex,
@@ -2139,25 +2541,77 @@ static inline void launch_backward_step_3d(
     TIDE_DTYPE const *const kyh, TIDE_DTYPE const *const kx,
     TIDE_DTYPE const *const kxh) {
   if (!use_fused) {
-    backward_kernel_e_mem_adj_3d<<<(unsigned)blocks_cells, threads_cells, 0,
-                                  stream>>>(
-        cb, lambda_ex, lambda_ey, lambda_ez, current.hy_z, current.hz_y,
-        current.hz_x, current.hx_z, current.hx_y, current.hy_x, bz, by, bx);
-    backward_kernel_e_adj_unfused_3d<<<(unsigned)blocks_cells, threads_cells, 0,
-                                      stream>>>(
-        cb, lambda_ex, lambda_ey, lambda_ez, lambda_hx, lambda_hy, lambda_hz,
-        current.hy_z, current.hz_y, current.hz_x, current.hx_z, current.hx_y,
-        current.hy_x, az, bz, ay, by, ax, bx, kz, ky, kx);
-    backward_kernel_h_mem_adj_3d<<<(unsigned)blocks_cells, threads_cells, 0,
-                                  stream>>>(
-        cq, lambda_hx, lambda_hy, lambda_hz, current.ey_z, current.ez_y,
-        current.ez_x, current.ex_z, current.ex_y, current.ey_x, bzh, byh, bxh);
-    backward_kernel_h_adj_unfused_3d<<<(unsigned)blocks_cells, threads_cells, 0,
-                                      stream>>>(
-        ca, cq, lambda_hx, lambda_hy, lambda_hz, lambda_ex, lambda_ey,
-        lambda_ez, current.ey_z, current.ez_y, current.ez_x, current.ex_z,
-        current.ex_y, current.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh, kyh,
-        kxh);
+    if (blocks_memory > 0) {
+      if (single_shot) {
+        backward_kernel_e_mem_adj_3d<true>
+            <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                cb, lambda_ex, lambda_ey, lambda_ez, current.hy_z, current.hz_y,
+                current.hz_x, current.hx_z, current.hx_y, current.hy_x, bz, by,
+                bx, config);
+      } else {
+        backward_kernel_e_mem_adj_3d<false>
+            <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                cb, lambda_ex, lambda_ey, lambda_ez, current.hy_z, current.hz_y,
+                current.hz_x, current.hx_z, current.hx_y, current.hy_x, bz, by,
+                bx, config);
+      }
+    }
+    if (single_shot) {
+      backward_kernel_e_adj_unfused_3d<true>
+          <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+              cb, lambda_ex, lambda_ey, lambda_ez, lambda_hx, lambda_hy,
+              lambda_hz, current.hy_z, current.hz_y, current.hz_x, current.hx_z,
+              current.hx_y, current.hy_x, az, bz, ay, by, ax, bx, kz, ky, kx,
+              config);
+    } else {
+      backward_kernel_e_adj_unfused_3d<false>
+          <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+              cb, lambda_ex, lambda_ey, lambda_ez, lambda_hx, lambda_hy,
+              lambda_hz, current.hy_z, current.hz_y, current.hz_x, current.hx_z,
+              current.hx_y, current.hy_x, az, bz, ay, by, ax, bx, kz, ky, kx,
+              config);
+    }
+    if (blocks_memory > 0) {
+      if (single_shot) {
+        backward_kernel_h_mem_adj_3d<true>
+            <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                cq, lambda_hx, lambda_hy, lambda_hz, current.ey_z, current.ez_y,
+                current.ez_x, current.ex_z, current.ex_y, current.ey_x, bzh, byh,
+                bxh, config);
+      } else {
+        backward_kernel_h_mem_adj_3d<false>
+            <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                cq, lambda_hx, lambda_hy, lambda_hz, current.ey_z, current.ez_y,
+                current.ez_x, current.ex_z, current.ex_y, current.ey_x, bzh, byh,
+                bxh, config);
+      }
+    }
+#if defined(TIDE_DTYPE_IS_FLOAT) && TIDE_STENCIL == 4
+    if (single_shot && threads_cells == 256) {
+      backward_kernel_h_adj_unfused_3d<true, true>
+          <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+              ca, cq, lambda_hx, lambda_hy, lambda_hz, lambda_ex, lambda_ey,
+              lambda_ez, current.ey_z, current.ez_y, current.ez_x, current.ex_z,
+              current.ex_y, current.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh,
+              kyh, kxh, config);
+      return;
+    }
+#endif
+    if (single_shot) {
+      backward_kernel_h_adj_unfused_3d<true>
+          <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+              ca, cq, lambda_hx, lambda_hy, lambda_hz, lambda_ex, lambda_ey,
+              lambda_ez, current.ey_z, current.ez_y, current.ez_x, current.ex_z,
+              current.ex_y, current.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh,
+              kyh, kxh, config);
+    } else {
+      backward_kernel_h_adj_unfused_3d<false>
+          <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+              ca, cq, lambda_hx, lambda_hy, lambda_hz, lambda_ex, lambda_ey,
+              lambda_ez, current.ey_z, current.ez_y, current.ez_x, current.ex_z,
+              current.ex_y, current.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh,
+              kyh, kxh, config);
+    }
     return;
   }
   backward_kernel_e_adj_fused_3d<<<(unsigned)blocks_cells, threads_cells, 0,
@@ -2165,7 +2619,7 @@ static inline void launch_backward_step_3d(
       cb, lambda_ex, lambda_ey, lambda_ez, lambda_hx, lambda_hy, lambda_hz,
       current.hy_z, current.hz_y, current.hz_x, current.hx_z, current.hx_y,
       current.hy_x, next.hy_z, next.hz_y, next.hz_x, next.hx_z, next.hx_y,
-      next.hy_x, az, bz, ay, by, ax, bx, kz, ky, kx);
+      next.hy_x, az, bz, ay, by, ax, bx, kz, ky, kx, config);
   swap_adjoint_memory_3d(current.hy_z, next.hy_z);
   swap_adjoint_memory_3d(current.hz_y, next.hz_y);
   swap_adjoint_memory_3d(current.hz_x, next.hz_x);
@@ -2177,7 +2631,7 @@ static inline void launch_backward_step_3d(
       ca, cq, lambda_hx, lambda_hy, lambda_hz, lambda_ex, lambda_ey, lambda_ez,
       current.ey_z, current.ez_y, current.ez_x, current.ex_z, current.ex_y,
       current.ey_x, next.ey_z, next.ez_y, next.ez_x, next.ex_z, next.ex_y,
-      next.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh, kyh, kxh);
+      next.ey_x, azh, bzh, ayh, byh, axh, bxh, kzh, kyh, kxh, config);
   swap_adjoint_memory_3d(current.ey_z, next.ey_z);
   swap_adjoint_memory_3d(current.ez_y, next.ez_y);
   swap_adjoint_memory_3d(current.ez_x, next.ez_x);
@@ -2186,9 +2640,11 @@ static inline void launch_backward_step_3d(
   swap_adjoint_memory_3d(current.ey_x, next.ey_x);
 }
 
-static inline void launch_backward_step_dual_3d(
+template <bool Electric>
+static inline void launch_backward_stage_dual_3d(
     bool const use_fused, int64_t const blocks_cells,
-    int const threads_cells, cudaStream_t const stream,
+    int64_t const blocks_memory, int const threads_cells,
+    cudaStream_t const stream, EM3DDeviceConfig const config,
     TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
     TIDE_DTYPE const *const cq, AdjointFields3D const first_fields,
     AdjointMemoryState3D &first_current, AdjointMemoryState3D &first_next,
@@ -2204,23 +2660,44 @@ static inline void launch_backward_step_dual_3d(
     TIDE_DTYPE const *const ky, TIDE_DTYPE const *const kyh,
     TIDE_DTYPE const *const kx, TIDE_DTYPE const *const kxh) {
   if (!use_fused) {
-    launch_backward_step_3d(
-        false, blocks_cells, threads_cells, stream, ca, cb, cq, first_fields.ex,
-        first_fields.ey, first_fields.ez, first_fields.hx, first_fields.hy,
-        first_fields.hz, first_current, first_next, az, bz, azh, bzh, ay, by,
-        ayh, byh, ax, bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh);
-    launch_backward_step_3d(
-        false, blocks_cells, threads_cells, stream, ca, cb, cq,
-        second_fields.ex, second_fields.ey, second_fields.ez, second_fields.hx,
-        second_fields.hy, second_fields.hz, second_current, second_next, az, bz,
-        azh, bzh, ay, by, ayh, byh, ax, bx, axh, bxh, kz, kzh, ky, kyh, kx,
-        kxh);
+    AdjointFields3D const fields[2] = {first_fields, second_fields};
+    AdjointMemoryState3D const memories[2] = {first_current, second_current};
+    for (int lane = 0; lane < 2; ++lane) {
+      AdjointFields3D const f = fields[lane];
+      AdjointMemoryState3D const m = memories[lane];
+      if constexpr (Electric) {
+        if (blocks_memory > 0) {
+          backward_kernel_e_mem_adj_3d<false>
+              <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                  cb, f.ex, f.ey, f.ez, m.hy_z, m.hz_y, m.hz_x, m.hx_z,
+                  m.hx_y, m.hy_x, bz, by, bx, config);
+        }
+        backward_kernel_e_adj_unfused_3d<false>
+            <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+                cb, f.ex, f.ey, f.ez, f.hx, f.hy, f.hz, m.hy_z, m.hz_y,
+                m.hz_x, m.hx_z, m.hx_y, m.hy_x, az, bz, ay, by, ax, bx,
+                kz, ky, kx, config);
+      } else {
+        if (blocks_memory > 0) {
+          backward_kernel_h_mem_adj_3d<false>
+              <<<(unsigned)blocks_memory, threads_cells, 0, stream>>>(
+                  cq, f.hx, f.hy, f.hz, m.ey_z, m.ez_y, m.ez_x, m.ex_z,
+                  m.ex_y, m.ey_x, bzh, byh, bxh, config);
+        }
+        backward_kernel_h_adj_unfused_3d<false>
+            <<<(unsigned)blocks_cells, threads_cells, 0, stream>>>(
+                ca, cq, f.hx, f.hy, f.hz, f.ex, f.ey, f.ez, m.ey_z, m.ez_y,
+                m.ez_x, m.ex_z, m.ex_y, m.ey_x, azh, bzh, ayh, byh, axh,
+                bxh, kzh, kyh, kxh, config);
+      }
+    }
     return;
   }
+  if constexpr (Electric) {
   backward_kernel_e_adj_fused_dual_3d<<<(unsigned)blocks_cells, threads_cells,
                                        0, stream>>>(
       cb, first_fields, first_current, first_next, second_fields, second_current,
-      second_next, az, bz, ay, by, ax, bx, kz, ky, kx);
+      second_next, az, bz, ay, by, ax, bx, kz, ky, kx, config);
   swap_adjoint_memory_3d(first_current.hy_z, first_next.hy_z);
   swap_adjoint_memory_3d(first_current.hz_y, first_next.hz_y);
   swap_adjoint_memory_3d(first_current.hz_x, first_next.hz_x);
@@ -2233,11 +2710,12 @@ static inline void launch_backward_step_dual_3d(
   swap_adjoint_memory_3d(second_current.hx_z, second_next.hx_z);
   swap_adjoint_memory_3d(second_current.hx_y, second_next.hx_y);
   swap_adjoint_memory_3d(second_current.hy_x, second_next.hy_x);
+  } else {
   backward_kernel_h_adj_fused_dual_3d<<<(unsigned)blocks_cells, threads_cells,
                                        0, stream>>>(
       ca, cq, first_fields, first_current, first_next, second_fields,
-      second_current, second_next, azh, bzh, ayh, byh, axh, bxh, kzh, kyh,
-      kxh);
+      second_current, second_next, azh, bzh, ayh, byh, axh, bxh, kzh, kyh, kxh,
+      config);
   swap_adjoint_memory_3d(first_current.ey_z, first_next.ey_z);
   swap_adjoint_memory_3d(first_current.ez_y, first_next.ez_y);
   swap_adjoint_memory_3d(first_current.ez_x, first_next.ez_x);
@@ -2250,6 +2728,7 @@ static inline void launch_backward_step_dual_3d(
   swap_adjoint_memory_3d(second_current.ex_z, second_next.ex_z);
   swap_adjoint_memory_3d(second_current.ex_y, second_next.ex_y);
   swap_adjoint_memory_3d(second_current.ey_x, second_next.ey_x);
+  }
 }
 
 static inline void copy_adjoint_memory_if_needed_3d(
@@ -2302,6 +2781,7 @@ __global__ void coeff_grad_3d(
     TIDE_DTYPE const *__restrict const lambda_ex,
     TIDE_DTYPE const *__restrict const lambda_ey,
     TIDE_DTYPE const *__restrict const lambda_ez,
+    TIDE_DTYPE const *__restrict const cb,
     SnapshotT const *__restrict const ex_store,
     SnapshotT const *__restrict const ey_store,
     SnapshotT const *__restrict const ez_store,
@@ -2310,144 +2790,73 @@ __global__ void coeff_grad_3d(
     SnapshotT const *__restrict const curl_z_store,
     TIDE_DTYPE *__restrict const grad_ca,
     TIDE_DTYPE *__restrict const grad_cb,
-    TIDE_DTYPE *__restrict const grad_ca_shot,
-    TIDE_DTYPE *__restrict const grad_cb_shot,
     bool const grad_ca_step,
     bool const grad_cb_step,
-    int64_t const step_ratio_eff) {
-  int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-  int64_t total = n_shots * shot_numel;
-  if (i >= total) {
+    int64_t const step_ratio_eff, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
+  int64_t const j =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (j >= shot_numel) {
     return;
   }
 
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
-  int const j = idx.j;
+  LinearCellIndex3D const idx = decode_linear_cell_index_3d(j, config);
   if (!is_active_cell_3d(idx)) {
     return;
   }
 
-  TIDE_DTYPE const lex_curr = lambda_ex[i];
-  TIDE_DTYPE const ley_curr = lambda_ey[i];
-  TIDE_DTYPE const lez_curr = lambda_ez[i];
+  bool const compute_ca = grad_ca_step && grad_ca != nullptr &&
+                          ex_store != nullptr && ey_store != nullptr &&
+                          ez_store != nullptr;
+  bool const compute_cb = grad_cb_step && grad_cb != nullptr &&
+                          curl_x_store != nullptr && curl_y_store != nullptr &&
+                          curl_z_store != nullptr;
+  TIDE_DTYPE const scale = static_cast<TIDE_DTYPE>(step_ratio_eff);
+  TIDE_DTYPE acc_ca_sum = 0;
+  TIDE_DTYPE acc_cb_sum = 0;
+  // Adjacent threads stay on adjacent cells while each thread folds shots,
+  // avoiding per-shot gradient traffic without sacrificing coalesced reads.
+  for (int64_t shot_idx = 0; shot_idx < n_shots; ++shot_idx) {
+    int64_t const i = shot_idx * shot_numel + j;
+    TIDE_DTYPE const lex_curr = lambda_ex[i];
+    TIDE_DTYPE const ley_curr = lambda_ey[i];
+    TIDE_DTYPE const lez_curr = lambda_ez[i];
 
-  if (grad_ca_step && grad_ca != nullptr && ex_store != nullptr &&
-      ey_store != nullptr && ez_store != nullptr) {
-    TIDE_DTYPE const acc_ca = lex_curr * decode_snapshot(ex_store[i]) +
-                              ley_curr * decode_snapshot(ey_store[i]) +
-                              lez_curr * decode_snapshot(ez_store[i]);
-    TIDE_DTYPE const scaled = acc_ca * (TIDE_DTYPE)step_ratio_eff;
-    if (ca_batched) {
-      grad_ca[i] += scaled;
-    } else if (n_shots == 1) {
-      grad_ca[j] += scaled;
-    } else if (grad_ca_shot != nullptr) {
-      grad_ca_shot[i] += scaled;
-    } else {
-      atomic_add_tide(&grad_ca[j], scaled);
+    if (compute_ca) {
+      TIDE_DTYPE const scaled =
+          (lex_curr * decode_snapshot(ex_store[i]) +
+           ley_curr * decode_snapshot(ey_store[i]) +
+           lez_curr * decode_snapshot(ez_store[i])) *
+          scale;
+      if (ca_batched) {
+        grad_ca[i] += scaled;
+      } else {
+        acc_ca_sum += scaled;
+      }
+    }
+
+    if (compute_cb) {
+      TIDE_DTYPE const scaled =
+          (lex_curr * decode_snapshot(curl_x_store[i]) +
+           ley_curr * decode_snapshot(curl_y_store[i]) +
+           lez_curr * decode_snapshot(curl_z_store[i])) *
+          scale;
+      if (cb_batched) {
+        grad_cb[i] += scaled;
+      } else {
+        acc_cb_sum += scaled;
+      }
     }
   }
 
-  if (grad_cb_step && grad_cb != nullptr && curl_x_store != nullptr &&
-      curl_y_store != nullptr && curl_z_store != nullptr) {
-    TIDE_DTYPE const acc_cb = lex_curr * decode_snapshot(curl_x_store[i]) +
-                              ley_curr * decode_snapshot(curl_y_store[i]) +
-                              lez_curr * decode_snapshot(curl_z_store[i]);
-    TIDE_DTYPE const scaled = acc_cb * (TIDE_DTYPE)step_ratio_eff;
-    if (cb_batched) {
-      grad_cb[i] += scaled;
-    } else if (n_shots == 1) {
-      grad_cb[j] += scaled;
-    } else if (grad_cb_shot != nullptr) {
-      grad_cb_shot[i] += scaled;
-    } else {
-      atomic_add_tide(&grad_cb[j], scaled);
-    }
+  if (compute_ca && !ca_batched) {
+    grad_ca[j] += acc_ca_sum;
+  }
+  if (compute_cb && !cb_batched) {
+    grad_cb[j] += acc_cb_sum;
   }
 }
 
-template <typename SnapshotT>
-__global__ void coeff_grad_eonly_3d(
-    TIDE_DTYPE const *__restrict const lambda_ex,
-    TIDE_DTYPE const *__restrict const lambda_ey,
-    TIDE_DTYPE const *__restrict const lambda_ez,
-    TIDE_DTYPE const *__restrict const ca,
-    TIDE_DTYPE const *__restrict const cb,
-    SnapshotT const *__restrict const ex_store,
-    SnapshotT const *__restrict const ey_store,
-    SnapshotT const *__restrict const ez_store,
-    SnapshotT const *__restrict const ex_next_store,
-    SnapshotT const *__restrict const ey_next_store,
-    SnapshotT const *__restrict const ez_next_store,
-    TIDE_DTYPE *__restrict const grad_ca,
-    TIDE_DTYPE *__restrict const grad_cb,
-    TIDE_DTYPE *__restrict const grad_ca_shot,
-    TIDE_DTYPE *__restrict const grad_cb_shot,
-    bool const grad_ca_step,
-    bool const grad_cb_step,
-    int64_t const step_ratio_eff) {
-  int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-  int64_t total = n_shots * shot_numel;
-  if (i >= total) {
-    return;
-  }
-
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
-  int const j = idx.j;
-  if (!is_active_cell_3d(idx)) {
-    return;
-  }
-
-  if (ex_store == nullptr || ey_store == nullptr || ez_store == nullptr) {
-    return;
-  }
-
-  TIDE_DTYPE const ex_curr = decode_snapshot(ex_store[i]);
-  TIDE_DTYPE const ey_curr = decode_snapshot(ey_store[i]);
-  TIDE_DTYPE const ez_curr = decode_snapshot(ez_store[i]);
-  TIDE_DTYPE const lex_curr = lambda_ex[i];
-  TIDE_DTYPE const ley_curr = lambda_ey[i];
-  TIDE_DTYPE const lez_curr = lambda_ez[i];
-
-  if (grad_ca_step && grad_ca != nullptr) {
-    TIDE_DTYPE const acc_ca =
-        lex_curr * ex_curr + ley_curr * ey_curr + lez_curr * ez_curr;
-    TIDE_DTYPE const scaled = acc_ca * (TIDE_DTYPE)step_ratio_eff;
-    if (ca_batched) {
-      grad_ca[i] += scaled;
-    } else if (n_shots == 1) {
-      grad_ca[j] += scaled;
-    } else if (grad_ca_shot != nullptr) {
-      grad_ca_shot[i] += scaled;
-    } else {
-      atomic_add_tide(&grad_ca[j], scaled);
-    }
-  }
-
-  if (grad_cb_step && grad_cb != nullptr && ex_next_store != nullptr &&
-      ey_next_store != nullptr && ez_next_store != nullptr) {
-    TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];
-    TIDE_DTYPE const cb_val = cb_batched ? cb[i] : cb[j];
-    TIDE_DTYPE const curl_x =
-        (decode_snapshot(ex_next_store[i]) - ca_val * ex_curr) / cb_val;
-    TIDE_DTYPE const curl_y =
-        (decode_snapshot(ey_next_store[i]) - ca_val * ey_curr) / cb_val;
-    TIDE_DTYPE const curl_z =
-        (decode_snapshot(ez_next_store[i]) - ca_val * ez_curr) / cb_val;
-    TIDE_DTYPE const acc_cb =
-        lex_curr * curl_x + ley_curr * curl_y + lez_curr * curl_z;
-    TIDE_DTYPE const scaled = acc_cb * (TIDE_DTYPE)step_ratio_eff;
-    if (cb_batched) {
-      grad_cb[i] += scaled;
-    } else if (n_shots == 1) {
-      grad_cb[j] += scaled;
-    } else if (grad_cb_shot != nullptr) {
-      grad_cb_shot[i] += scaled;
-    } else {
-      atomic_add_tide(&grad_cb[j], scaled);
-    }
-  }
-}
 
 template <typename SnapshotT>
 __global__ void born_bggrad_prepare_direct_3d(
@@ -2487,14 +2896,15 @@ __global__ void born_bggrad_prepare_direct_3d(
     bool const grad_cb_step,
     bool const grad_dca_step,
     bool const grad_dcb_step,
-    int64_t const step_ratio_eff) {
+    int64_t const step_ratio_eff, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * shot_numel;
   if (i >= total) {
     return;
   }
 
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
+  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i, config);
   int const j = idx.j;
   if (!is_active_cell_3d(idx)) {
     return;
@@ -2590,7 +3000,10 @@ __global__ void born_bggrad_prepare_direct_3d(
   }
 }
 
-__global__ void born_bggrad_direct_dcb_to_eta_h_3d(
+// Add the coefficient-direction part of the E transpose after its ordinary
+// memory advance, but before either H transpose.  Its memory contribution must
+// enter this time level without an extra factor of b.
+__global__ void born_bggrad_direct_e_adj_3d(
     TIDE_DTYPE const *__restrict const dcb,
     TIDE_DTYPE const *__restrict const lambda_ex,
     TIDE_DTYPE const *__restrict const lambda_ey,
@@ -2598,96 +3011,78 @@ __global__ void born_bggrad_direct_dcb_to_eta_h_3d(
     TIDE_DTYPE *__restrict const eta_hx,
     TIDE_DTYPE *__restrict const eta_hy,
     TIDE_DTYPE *__restrict const eta_hz,
-    TIDE_DTYPE const *__restrict const azh,
-    TIDE_DTYPE const *__restrict const ayh,
-    TIDE_DTYPE const *__restrict const axh,
-    TIDE_DTYPE const *__restrict const kzh,
-    TIDE_DTYPE const *__restrict const kyh,
-    TIDE_DTYPE const *__restrict const kxh) {
-  int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-  int64_t total = n_shots * shot_numel;
-  if (i >= total) {
+    AdjointMemoryState3D const memory,
+    TIDE_DTYPE const *__restrict const az,
+    TIDE_DTYPE const *__restrict const ay,
+    TIDE_DTYPE const *__restrict const ax,
+    TIDE_DTYPE const *__restrict const kz,
+    TIDE_DTYPE const *__restrict const ky,
+    TIDE_DTYPE const *__restrict const kx, EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
+  int64_t i = 0;
+  LinearCellIndex3D idx{};
+  if (!current_cell_index_3d(&idx, &i, config) || !is_active_cell_3d(idx)) {
     return;
   }
-
-  LinearCellIndex3D const idx = decode_linear_cell_index_3d(i);
   int const j = idx.j;
   int const z = idx.z;
   int const y = idx.y;
   int const x = idx.x;
-
-  if (!is_active_cell_3d(idx)) {
-    return;
+  TIDE_DTYPE const q_ex = dcb[j] * lambda_ex[i];
+  TIDE_DTYPE const q_ey = dcb[j] * lambda_ey[i];
+  TIDE_DTYPE const q_ez = dcb[j] * lambda_ez[i];
+  if (z < pml_z0 || z >= pml_z1) {
+    int64_t const mz = compact_state_index_3d(idx.shot_idx, z, y, x, 0, config);
+    memory.hy_z[mz] += q_ex;
+    memory.hx_z[mz] -= q_ey;
+  }
+  if (y < pml_y0 || y >= pml_y1) {
+    int64_t const my = compact_state_index_3d(idx.shot_idx, z, y, x, 1, config);
+    memory.hz_y[my] -= q_ex;
+    memory.hx_y[my] += q_ez;
+  }
+  if (x < pml_x0 || x >= pml_x1) {
+    int64_t const mx = compact_state_index_3d(idx.shot_idx, z, y, x, 2, config);
+    memory.hz_x[mx] += q_ey;
+    memory.hy_x[mx] -= q_ez;
   }
 
-#define DCB_BG(dz, dy, dx) dcb[ND_INDEX_J(j, dz, dy, dx)]
-#define LEX_BG(dz, dy, dx) lambda_ex[ND_INDEX(i, dz, dy, dx)]
-#define LEY_BG(dz, dy, dx) lambda_ey[ND_INDEX(i, dz, dy, dx)]
-#define LEZ_BG(dz, dy, dx) lambda_ez[ND_INDEX(i, dz, dy, dx)]
-
-  int const pml_z0h = static_cast<int>(pml_z0);
-  int const pml_z1h = tide_max(pml_z0h, static_cast<int>(pml_z1) - 1);
-  int const pml_y0h = static_cast<int>(pml_y0);
-  int const pml_y1h = tide_max(pml_y0h, static_cast<int>(pml_y1) - 1);
-  int const pml_x0h = static_cast<int>(pml_x0);
-  int const pml_x1h = tide_max(pml_x0h, static_cast<int>(pml_x1) - 1);
-
-  bool const pml_z_h = (z < pml_z0h) || (z >= pml_z1h);
-  bool const pml_y_h = (y < pml_y0h) || (y >= pml_y1h);
-  bool const pml_x_h = (x < pml_x0h) || (x >= pml_x1h);
-
-  TIDE_DTYPE dLey_dz = 0;
-  TIDE_DTYPE dLez_dy = 0;
-  TIDE_DTYPE dLez_dx = 0;
-  TIDE_DTYPE dLex_dz = 0;
-  TIDE_DTYPE dLex_dy = 0;
-  TIDE_DTYPE dLey_dx = 0;
-
-  if (z < idx.nz_i - FD_PAD) {
-    dLey_dz = -DIFFZ1_ADJ(DCB_BG, LEY_BG);
-    if (pml_z_h) {
-      dLey_dz = dLey_dz / kzh[z] + azh[z] * dLey_dz;
-    }
-  }
-  if (y < idx.ny_i - FD_PAD) {
-    dLez_dy = -DIFFY1_ADJ(DCB_BG, LEZ_BG);
-    if (pml_y_h) {
-      dLez_dy = dLez_dy / kyh[y] + ayh[y] * dLez_dy;
-    }
-  }
-  if (x < idx.nx_i - FD_PAD) {
-    dLez_dx = -DIFFX1_ADJ(DCB_BG, LEZ_BG);
-    if (pml_x_h) {
-      dLez_dx = dLez_dx / kxh[x] + axh[x] * dLez_dx;
-    }
-  }
-  if (z < idx.nz_i - FD_PAD) {
-    dLex_dz = -DIFFZ1_ADJ(DCB_BG, LEX_BG);
-    if (pml_z_h) {
-      dLex_dz = dLex_dz / kzh[z] + azh[z] * dLex_dz;
-    }
-  }
-  if (y < idx.ny_i - FD_PAD) {
-    dLex_dy = -DIFFY1_ADJ(DCB_BG, LEX_BG);
-    if (pml_y_h) {
-      dLex_dy = dLex_dy / kyh[y] + ayh[y] * dLex_dy;
-    }
-  }
-  if (x < idx.nx_i - FD_PAD) {
-    dLey_dx = -DIFFX1_ADJ(DCB_BG, LEY_BG);
-    if (pml_x_h) {
-      dLey_dx = dLey_dx / kxh[x] + axh[x] * dLey_dx;
-    }
-  }
-
-  eta_hx[i] += dLey_dz - dLez_dy;
-  eta_hy[i] += dLez_dx - dLex_dz;
-  eta_hz[i] += dLex_dy - dLey_dx;
-
-#undef DCB_BG
-#undef LEX_BG
-#undef LEY_BG
-#undef LEZ_BG
+#define RAW_DIRECT_HY_Z(dz, dy, dx)                                          \
+  raw_e_side<0, false, false, true>(                                         \
+      dcb, lambda_ex, nullptr, az, nullptr, kz, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+#define RAW_DIRECT_HZ_Y(dz, dy, dx)                                          \
+  raw_e_side<1, true, false, true>(                                          \
+      dcb, lambda_ex, nullptr, ay, nullptr, ky, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+#define RAW_DIRECT_HZ_X(dz, dy, dx)                                          \
+  raw_e_side<2, false, false, true>(                                         \
+      dcb, lambda_ey, nullptr, ax, nullptr, kx, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+#define RAW_DIRECT_HX_Z(dz, dy, dx)                                          \
+  raw_e_side<0, true, false, true>(                                          \
+      dcb, lambda_ey, nullptr, az, nullptr, kz, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+#define RAW_DIRECT_HX_Y(dz, dy, dx)                                          \
+  raw_e_side<1, false, false, true>(                                         \
+      dcb, lambda_ez, nullptr, ay, nullptr, ky, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+#define RAW_DIRECT_HY_X(dz, dy, dx)                                          \
+  raw_e_side<2, true, false, true>(                                          \
+      dcb, lambda_ez, nullptr, ax, nullptr, kx, i, j, idx.shot_idx, z, y, x, \
+      (dz), (dy), (dx), false, config)
+  eta_hx[i] += DIFFZ1_ADJ(RAW_DIRECT_HX_Z, RAW_ONE) +
+               DIFFY1_ADJ(RAW_DIRECT_HX_Y, RAW_ONE);
+  eta_hy[i] += DIFFZ1_ADJ(RAW_DIRECT_HY_Z, RAW_ONE) +
+               DIFFX1_ADJ(RAW_DIRECT_HY_X, RAW_ONE);
+  eta_hz[i] += DIFFY1_ADJ(RAW_DIRECT_HZ_Y, RAW_ONE) +
+               DIFFX1_ADJ(RAW_DIRECT_HZ_X, RAW_ONE);
+#undef RAW_DIRECT_HY_Z
+#undef RAW_DIRECT_HZ_Y
+#undef RAW_DIRECT_HZ_X
+#undef RAW_DIRECT_HX_Z
+#undef RAW_DIRECT_HX_Y
+#undef RAW_DIRECT_HY_X
 }
 
 __global__ void add_eta_source_3d(
@@ -2696,7 +3091,9 @@ __global__ void add_eta_source_3d(
     TIDE_DTYPE *__restrict const eta_ez,
     TIDE_DTYPE *__restrict const eta_source_ex,
     TIDE_DTYPE *__restrict const eta_source_ey,
-    TIDE_DTYPE *__restrict const eta_source_ez) {
+    TIDE_DTYPE *__restrict const eta_source_ez,
+    EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t total = n_shots * shot_numel;
   if (i >= total) {
@@ -2711,7 +3108,9 @@ __global__ void add_eta_source_3d(
 }
 
 __global__ void combine_grad_shot_3d(TIDE_DTYPE *__restrict const grad,
-                                     TIDE_DTYPE const *__restrict const grad_shot) {
+                                     TIDE_DTYPE const *__restrict const grad_shot,
+                                     EM3DDeviceConfig const config) {
+  EM3D_BIND_DEVICE_CONFIG();
   int64_t idx =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   if (idx >= shot_numel) {
@@ -2726,199 +3125,46 @@ __global__ void combine_grad_shot_3d(TIDE_DTYPE *__restrict const grad,
   grad[idx] += sum;
 }
 
-__global__ void convert_grad_ca_cb_to_eps_sigma_3d(
-    TIDE_DTYPE const *__restrict const ca,
-    TIDE_DTYPE const *__restrict const cb,
-    TIDE_DTYPE const *__restrict const grad_ca,
-    TIDE_DTYPE const *__restrict const grad_cb,
-    TIDE_DTYPE *__restrict const grad_eps,
-    TIDE_DTYPE *__restrict const grad_sigma,
-    TIDE_DTYPE const dt_h,
-    bool const ca_requires_grad,
-    bool const cb_requires_grad) {
-  int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-  int64_t total = ca_batched ? (n_shots * shot_numel) : shot_numel;
-  if (idx >= total) {
-    return;
-  }
 
-  int64_t shot_idx = ca_batched ? (idx / shot_numel) : 0;
-  int64_t j = ca_batched ? (idx - shot_idx * shot_numel) : idx;
-  int64_t out_idx = ca_batched ? idx : j;
-  int64_t ca_idx = ca_batched ? idx : j;
-  int64_t cb_idx = cb_batched ? (shot_idx * shot_numel + j) : j;
-
-  TIDE_DTYPE const ca_val = ca[ca_idx];
-  TIDE_DTYPE const cb_val = cb[cb_idx];
-  TIDE_DTYPE const cb_sq = cb_val * cb_val;
-  TIDE_DTYPE const inv_dt = (TIDE_DTYPE)1 / dt_h;
-
-  TIDE_DTYPE grad_ca_val = 0;
-  TIDE_DTYPE grad_cb_val = 0;
-  if (ca_requires_grad && grad_ca != nullptr) {
-    grad_ca_val = grad_ca[out_idx];
-  }
-  if (cb_requires_grad && grad_cb != nullptr) {
-    grad_cb_val = grad_cb[out_idx];
-  }
-
-  TIDE_DTYPE const dca_de = ((TIDE_DTYPE)1 - ca_val) * cb_val * inv_dt;
-  TIDE_DTYPE const dcb_de = -cb_sq * inv_dt;
-  TIDE_DTYPE const dca_ds = -((TIDE_DTYPE)0.5) * ((TIDE_DTYPE)1 + ca_val) * cb_val;
-  TIDE_DTYPE const dcb_ds = -((TIDE_DTYPE)0.5) * cb_sq;
-
-  if (grad_eps != nullptr) {
-    TIDE_DTYPE const grad_e = grad_ca_val * dca_de + grad_cb_val * dcb_de;
-    grad_eps[out_idx] = grad_e * kEp0;
-  }
-  if (grad_sigma != nullptr) {
-    grad_sigma[out_idx] = grad_ca_val * dca_ds + grad_cb_val * dcb_ds;
-  }
-}
-
-static void set_constants(
-    TIDE_DTYPE const rdz_h,
-    TIDE_DTYPE const rdy_h,
-    TIDE_DTYPE const rdx_h,
-    int64_t const n_shots_h,
-    int64_t const nz_h,
-    int64_t const ny_h,
-    int64_t const nx_h,
-    int64_t const shot_numel_h,
-    int64_t const n_sources_per_shot_h,
-    int64_t const n_receivers_per_shot_h,
-    int64_t const pml_z0_h,
-    int64_t const pml_y0_h,
-    int64_t const pml_x0_h,
-    int64_t const pml_z1_h,
-    int64_t const pml_y1_h,
-    int64_t const pml_x1_h,
-    bool const ca_batched_h,
-    bool const cb_batched_h,
-    bool const cq_batched_h,
+static EM3DDeviceConfig make_device_config(
+    TIDE_DTYPE const rdz_h, TIDE_DTYPE const rdy_h,
+    TIDE_DTYPE const rdx_h, int64_t const n_shots_h,
+    int64_t const nz_h, int64_t const ny_h, int64_t const nx_h,
+    int64_t const shot_numel_h, int64_t const n_sources_per_shot_h,
+    int64_t const n_receivers_per_shot_h, int64_t const pml_z0_h,
+    int64_t const pml_y0_h, int64_t const pml_x0_h,
+    int64_t const pml_z1_h, int64_t const pml_y1_h,
+    int64_t const pml_x1_h, bool const ca_batched_h,
+    bool const cb_batched_h, bool const cq_batched_h,
     bool const compact_cpml_states_h) {
-  struct ConstantCache3D {
-    bool initialized = false;
-    TIDE_DTYPE rdz_h = (TIDE_DTYPE)0;
-    TIDE_DTYPE rdy_h = (TIDE_DTYPE)0;
-    TIDE_DTYPE rdx_h = (TIDE_DTYPE)0;
-    int64_t n_shots_h = -1;
-    int64_t nz_h = -1;
-    int64_t ny_h = -1;
-    int64_t nx_h = -1;
-    int64_t shot_numel_h = -1;
-    int64_t n_sources_per_shot_h = -1;
-    int64_t n_receivers_per_shot_h = -1;
-    int64_t pml_z0_h = -1;
-    int64_t pml_y0_h = -1;
-    int64_t pml_x0_h = -1;
-    int64_t pml_z1_h = -1;
-    int64_t pml_y1_h = -1;
-    int64_t pml_x1_h = -1;
-    bool ca_batched_h = false;
-    bool cb_batched_h = false;
-    bool cq_batched_h = false;
-    bool compact_cpml_states_h = false;
-  };
-  static ConstantCache3D cache{};
-  if (cache.initialized && cache.rdz_h == rdz_h && cache.rdy_h == rdy_h &&
-      cache.rdx_h == rdx_h && cache.n_shots_h == n_shots_h &&
-      cache.nz_h == nz_h && cache.ny_h == ny_h && cache.nx_h == nx_h &&
-      cache.shot_numel_h == shot_numel_h &&
-      cache.n_sources_per_shot_h == n_sources_per_shot_h &&
-      cache.n_receivers_per_shot_h == n_receivers_per_shot_h &&
-      cache.pml_z0_h == pml_z0_h && cache.pml_y0_h == pml_y0_h &&
-      cache.pml_x0_h == pml_x0_h && cache.pml_z1_h == pml_z1_h &&
-      cache.pml_y1_h == pml_y1_h && cache.pml_x1_h == pml_x1_h &&
-      cache.ca_batched_h == ca_batched_h &&
-      cache.cb_batched_h == cb_batched_h &&
-      cache.cq_batched_h == cq_batched_h &&
-      cache.compact_cpml_states_h == compact_cpml_states_h) {
-    return;
-  }
-
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(rdz, &rdz_h, sizeof(TIDE_DTYPE)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(rdy, &rdy_h, sizeof(TIDE_DTYPE)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(rdx, &rdx_h, sizeof(TIDE_DTYPE)),
-                            __FILE__, __LINE__);
-
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(n_shots, &n_shots_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(nz, &nz_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(ny, &ny_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(nx, &nx_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(shot_numel, &shot_numel_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(
-      cudaMemcpyToSymbol(n_sources_per_shot, &n_sources_per_shot_h, sizeof(int64_t)),
-      __FILE__, __LINE__);
-  tide::cuda_check_or_abort(
-      cudaMemcpyToSymbol(n_receivers_per_shot, &n_receivers_per_shot_h, sizeof(int64_t)),
-      __FILE__, __LINE__);
-
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_z0, &pml_z0_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_y0, &pml_y0_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_x0, &pml_x0_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_z1, &pml_z1_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_y1, &pml_y1_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(pml_x1, &pml_x1_h, sizeof(int64_t)),
-                            __FILE__, __LINE__);
-
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(ca_batched, &ca_batched_h, sizeof(bool)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(cb_batched, &cb_batched_h, sizeof(bool)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(cudaMemcpyToSymbol(cq_batched, &cq_batched_h, sizeof(bool)),
-                            __FILE__, __LINE__);
-  tide::cuda_check_or_abort(
-      cudaMemcpyToSymbol(compact_cpml_states, &compact_cpml_states_h,
-                         sizeof(bool)),
-      __FILE__, __LINE__);
-
-  cache.initialized = true;
-  cache.rdz_h = rdz_h;
-  cache.rdy_h = rdy_h;
-  cache.rdx_h = rdx_h;
-  cache.n_shots_h = n_shots_h;
-  cache.nz_h = nz_h;
-  cache.ny_h = ny_h;
-  cache.nx_h = nx_h;
-  cache.shot_numel_h = shot_numel_h;
-  cache.n_sources_per_shot_h = n_sources_per_shot_h;
-  cache.n_receivers_per_shot_h = n_receivers_per_shot_h;
-  cache.pml_z0_h = pml_z0_h;
-  cache.pml_y0_h = pml_y0_h;
-  cache.pml_x0_h = pml_x0_h;
-  cache.pml_z1_h = pml_z1_h;
-  cache.pml_y1_h = pml_y1_h;
-  cache.pml_x1_h = pml_x1_h;
-  cache.ca_batched_h = ca_batched_h;
-  cache.cb_batched_h = cb_batched_h;
-  cache.cq_batched_h = cq_batched_h;
-  cache.compact_cpml_states_h = compact_cpml_states_h;
+  EM3DDeviceConfig config{};
+  config.rdz = rdz_h;
+  config.rdy = rdy_h;
+  config.rdx = rdx_h;
+  config.n_shots = n_shots_h;
+  config.nz = nz_h;
+  config.ny = ny_h;
+  config.nx = nx_h;
+  config.shot_numel = shot_numel_h;
+  config.n_sources_per_shot = n_sources_per_shot_h;
+  config.n_receivers_per_shot = n_receivers_per_shot_h;
+  config.pml_z0 = pml_z0_h;
+  config.pml_y0 = pml_y0_h;
+  config.pml_x0 = pml_x0_h;
+  config.pml_z1 = pml_z1_h;
+  config.pml_y1 = pml_y1_h;
+  config.pml_x1 = pml_x1_h;
+  config.ca_batched = ca_batched_h;
+  config.cb_batched = cb_batched_h;
+  config.cq_batched = cq_batched_h;
+  config.compact_cpml_states = compact_cpml_states_h;
+  return config;
 }
 
 struct ScalarLaunchConfig3D {
   int threads_cells;
   int64_t blocks_cells;
-  dim3 cell_grid;
-  dim3 cell_block;
-  int spatial_threads_cells;
-  int spatial_block_x;
-  int spatial_block_y;
-  int spatial_block_z;
-  int64_t spatial_blocks_z_per_shot;
-  bool spatial_cells;
+  int64_t blocks_gradient;
   int threads_sr;
   int64_t blocks_sources;
   int64_t blocks_receivers;
@@ -2943,58 +3189,39 @@ static inline int normalize_cell_threads_3d(int64_t const n_threads) {
   return 512;
 }
 
-static inline dim3 make_spatial_cell_block_3d(int const threads_cells) {
-  if (threads_cells <= 32) {
-    return dim3(32, 1, 1);
-  }
-  if (threads_cells <= 64) {
-    return dim3(32, 2, 1);
-  }
-  if (threads_cells <= 128) {
-    return dim3(32, 4, 1);
-  }
-  if (threads_cells <= 256) {
-    return dim3(32, 8, 1);
-  }
-  return dim3(32, 8, 2);
-}
 
 static inline int64_t ceil_div_i64(int64_t const num, int64_t const den) {
   return (num + den - 1) / den;
+}
+static inline int64_t pml_shell_blocks_3d(
+    int64_t const n_shots_h, int64_t const nz_h, int64_t const ny_h,
+    int64_t const nx_h, int64_t const pml_z0_h, int64_t const pml_y0_h,
+    int64_t const pml_x0_h, int64_t const pml_z1_h,
+    int64_t const pml_y1_h, int64_t const pml_x1_h,
+    int64_t const threads_cells) {
+  int64_t const active_z = nz_h - 2 * FD_PAD + 1;
+  int64_t const active_y = ny_h - 2 * FD_PAD + 1;
+  int64_t const active_x = nx_h - 2 * FD_PAD + 1;
+  int64_t const interior_z = pml_z1_h - pml_z0_h;
+  int64_t const interior_y = pml_y1_h - pml_y0_h;
+  int64_t const interior_x = pml_x1_h - pml_x0_h;
+  int64_t const shell_per_shot =
+      active_z * active_y * active_x -
+      interior_z * interior_y * interior_x;
+  return ceil_div_i64(n_shots_h * shell_per_shot, threads_cells);
 }
 
 static inline ScalarLaunchConfig3D make_scalar_launch_config_3d(
     int64_t const n_shots_h, int64_t const nz_h, int64_t const ny_h,
     int64_t const nx_h, int64_t const n_sources_per_shot_h,
-    int64_t const n_receivers_per_shot_h, int64_t const n_threads_h,
-    bool const enable_spatial_cells) {
+    int64_t const n_receivers_per_shot_h, int64_t const n_threads_h) {
   ScalarLaunchConfig3D cfg{};
   cfg.threads_cells = normalize_cell_threads_3d(n_threads_h);
   int64_t const shot_numel_h = nz_h * ny_h * nx_h;
   int64_t const total_cells = n_shots_h * shot_numel_h;
   cfg.blocks_cells = (total_cells + cfg.threads_cells - 1) / cfg.threads_cells;
-  cfg.spatial_cells = enable_spatial_cells && n_threads_h > 0;
-  if (cfg.spatial_cells) {
-    cfg.cell_block = make_spatial_cell_block_3d(cfg.threads_cells);
-    cfg.spatial_threads_cells =
-        (int)cfg.cell_block.x * (int)cfg.cell_block.y * (int)cfg.cell_block.z;
-    cfg.spatial_block_x = (int)cfg.cell_block.x;
-    cfg.spatial_block_y = (int)cfg.cell_block.y;
-    cfg.spatial_block_z = (int)cfg.cell_block.z;
-    cfg.spatial_blocks_z_per_shot = ceil_div_i64(nz_h, cfg.cell_block.z);
-    cfg.cell_grid =
-        dim3((unsigned)ceil_div_i64(nx_h, cfg.cell_block.x),
-             (unsigned)ceil_div_i64(ny_h, cfg.cell_block.y),
-             (unsigned)(n_shots_h * cfg.spatial_blocks_z_per_shot));
-  } else {
-    cfg.cell_block = dim3((unsigned)cfg.threads_cells, 1, 1);
-    cfg.cell_grid = dim3((unsigned)cfg.blocks_cells, 1, 1);
-    cfg.spatial_threads_cells = 0;
-    cfg.spatial_block_x = 0;
-    cfg.spatial_block_y = 0;
-    cfg.spatial_block_z = 0;
-    cfg.spatial_blocks_z_per_shot = 0;
-  }
+  cfg.blocks_gradient =
+      (shot_numel_h + cfg.threads_cells - 1) / cfg.threads_cells;
 
   cfg.threads_sr = 256;
   int64_t const total_sources = n_shots_h * n_sources_per_shot_h;
@@ -3007,7 +3234,367 @@ static inline ScalarLaunchConfig3D make_scalar_launch_config_3d(
                           : 1;
   return cfg;
 }
+
 }  // namespace
+
+extern "C" void FUNC(prepare_material)(
+    TIDE_DTYPE const *const epsilon,
+    TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu,
+    TIDE_DTYPE *const ca,
+    TIDE_DTYPE *const cb,
+    TIDE_DTYPE *const cq,
+    TIDE_DTYPE const dt,
+    int64_t const numel,
+    int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int const threads = 256;
+  int64_t const blocks = (numel + threads - 1) / threads;
+  prepare_material_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      epsilon, sigma, mu, ca, cb, cq, dt, numel);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+extern "C" void FUNC(prepare_born_material)(
+    TIDE_DTYPE const *const epsilon,
+    TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu,
+    TIDE_DTYPE const *const depsilon,
+    TIDE_DTYPE const *const dsigma,
+    TIDE_DTYPE *const ca,
+    TIDE_DTYPE *const cb,
+    TIDE_DTYPE *const cq,
+    TIDE_DTYPE *const dca,
+    TIDE_DTYPE *const dcb,
+    TIDE_DTYPE const dt,
+    int64_t const numel,
+    int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int const threads = 256;
+  int64_t const blocks = (numel + threads - 1) / threads;
+  prepare_born_material_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      epsilon, sigma, mu, depsilon, dsigma, ca, cb, cq, dca, dcb, dt, numel);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+extern "C" void FUNC(prepare_source)(
+    TIDE_DTYPE const *const source,
+    TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i,
+    TIDE_DTYPE *const f,
+    TIDE_DTYPE const source_coeff,
+    int64_t const nt,
+    int64_t const n_shots_h,
+    int64_t const n_sources_h,
+    int64_t const model_numel,
+    bool const cb_batched_h,
+    int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int64_t const sample_count = nt * n_shots_h * n_sources_h;
+  int const threads = 256;
+  int64_t const blocks = (sample_count + threads - 1) / threads;
+  prepare_source_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      source, cb, sources_i, f, source_coeff, sample_count, n_shots_h,
+      n_sources_h, model_numel, cb_batched_h);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+extern "C" void FUNC(source_vjp)(
+    TIDE_DTYPE const *const source,
+    TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i,
+    TIDE_DTYPE const *const grad_f,
+    TIDE_DTYPE *const grad_source,
+    TIDE_DTYPE *const grad_epsilon,
+    TIDE_DTYPE *const grad_sigma,
+    TIDE_DTYPE const source_coeff,
+    TIDE_DTYPE const dt,
+    int64_t const nt,
+    int64_t const n_shots_h,
+    int64_t const n_sources_h,
+    int64_t const model_numel,
+    bool const cb_batched_h,
+    bool const epsilon_requires_grad,
+    bool const sigma_requires_grad,
+    int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int64_t const sample_count = nt * n_shots_h * n_sources_h;
+  int const threads = 256;
+  int64_t const blocks = (sample_count + threads - 1) / threads;
+  source_vjp_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      source, cb, sources_i, grad_f, grad_source, grad_epsilon, grad_sigma,
+      source_coeff, dt, sample_count, n_shots_h, n_sources_h, model_numel,
+      cb_batched_h, epsilon_requires_grad, sigma_requires_grad);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+static void FUNC(forward_no_storage)(
+    TIDE_DTYPE const *const ca,
+    TIDE_DTYPE const *const cb,
+    TIDE_DTYPE const *const cq,
+    TIDE_DTYPE const *const f,
+    TIDE_DTYPE *const ex,
+    TIDE_DTYPE *const ey,
+    TIDE_DTYPE *const ez,
+    TIDE_DTYPE *const hx,
+    TIDE_DTYPE *const hy,
+    TIDE_DTYPE *const hz,
+    TIDE_DTYPE *const m_hz_y,
+    TIDE_DTYPE *const m_hy_z,
+    TIDE_DTYPE *const m_hx_z,
+    TIDE_DTYPE *const m_hz_x,
+    TIDE_DTYPE *const m_hy_x,
+    TIDE_DTYPE *const m_hx_y,
+    TIDE_DTYPE *const m_ey_z,
+    TIDE_DTYPE *const m_ez_y,
+    TIDE_DTYPE *const m_ez_x,
+    TIDE_DTYPE *const m_ex_z,
+    TIDE_DTYPE *const m_ex_y,
+    TIDE_DTYPE *const m_ey_x,
+    TIDE_DTYPE const *const debye_a,
+    TIDE_DTYPE const *const debye_b,
+    TIDE_DTYPE const *const debye_cp,
+    TIDE_DTYPE *const pol_ex,
+    TIDE_DTYPE *const pol_ey,
+    TIDE_DTYPE *const pol_ez,
+    TIDE_DTYPE *const ex_prev,
+    TIDE_DTYPE *const ey_prev,
+    TIDE_DTYPE *const ez_prev,
+    TIDE_DTYPE *const r,
+    int64_t const n_poles,
+    TIDE_DTYPE const *const az,
+    TIDE_DTYPE const *const bz,
+    TIDE_DTYPE const *const azh,
+    TIDE_DTYPE const *const bzh,
+    TIDE_DTYPE const *const ay,
+    TIDE_DTYPE const *const by,
+    TIDE_DTYPE const *const ayh,
+    TIDE_DTYPE const *const byh,
+    TIDE_DTYPE const *const ax,
+    TIDE_DTYPE const *const bx,
+    TIDE_DTYPE const *const axh,
+    TIDE_DTYPE const *const bxh,
+    TIDE_DTYPE const *const kz,
+    TIDE_DTYPE const *const kzh,
+    TIDE_DTYPE const *const ky,
+    TIDE_DTYPE const *const kyh,
+    TIDE_DTYPE const *const kx,
+    TIDE_DTYPE const *const kxh,
+    int64_t const *const sources_i,
+    int64_t const *const receivers_i,
+    TIDE_DTYPE const rdz_h,
+    TIDE_DTYPE const rdy_h,
+    TIDE_DTYPE const rdx_h,
+    TIDE_DTYPE const dt_h,
+    int64_t const nt,
+    int64_t const n_shots_h,
+    int64_t const nz_h,
+    int64_t const ny_h,
+    int64_t const nx_h,
+    int64_t const n_sources_per_shot_h,
+    int64_t const n_receivers_per_shot_h,
+    int64_t const step_ratio_h,
+    bool const has_dispersion,
+    bool const ca_batched_h,
+    bool const cb_batched_h,
+    bool const cq_batched_h,
+    int64_t const start_t,
+    int64_t const pml_z0_h,
+    int64_t const pml_y0_h,
+    int64_t const pml_x0_h,
+    int64_t const pml_z1_h,
+    int64_t const pml_y1_h,
+    int64_t const pml_x1_h,
+    int64_t const source_component,
+    int64_t const receiver_component,
+    int64_t const n_threads,
+    int64_t const device,
+    void *const compute_stream_handle) {
+  (void)dt_h;
+  (void)step_ratio_h;
+
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute =
+      resolve_cuda_stream(compute_stream_handle);
+
+  int64_t const shot_numel_h = nz_h * ny_h * nx_h;
+  EM3DDeviceConfig const device_config = make_device_config(
+      rdz_h,
+      rdy_h,
+      rdx_h,
+      n_shots_h,
+      nz_h,
+      ny_h,
+      nx_h,
+      shot_numel_h,
+      n_sources_per_shot_h,
+      n_receivers_per_shot_h,
+      pml_z0_h,
+      pml_y0_h,
+      pml_x0_h,
+      pml_z1_h,
+      pml_y1_h,
+      pml_x1_h,
+      ca_batched_h,
+      cb_batched_h,
+      cq_batched_h,
+      true);
+
+  TIDE_DTYPE *source_field = ey;
+  if (source_component == 0) {
+    source_field = ex;
+  } else if (source_component == 2) {
+    source_field = ez;
+  }
+
+  TIDE_DTYPE const *receiver_field = ey;
+  if (receiver_component == 0) {
+    receiver_field = ex;
+  } else if (receiver_component == 2) {
+    receiver_field = ez;
+  }
+
+  ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
+      n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
+      n_receivers_per_shot_h, n_threads);
+
+
+
+  for (int64_t t = start_t; t < start_t + nt; ++t) {
+    forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
+                       launch_cfg.threads_cells, 0, stream_compute>>>(
+        cq,
+        ex,
+        ey,
+        ez,
+        hx,
+        hy,
+        hz,
+        m_ey_z,
+        m_ez_y,
+        m_ez_x,
+        m_ex_z,
+        m_ex_y,
+        m_ey_x,
+        azh,
+        bzh,
+        ayh,
+        byh,
+        axh,
+        bxh,
+        kzh,
+        kyh,
+        kxh,
+        device_config);
+
+    if (has_dispersion) {
+      size_t const field_bytes =
+          (size_t)(n_shots_h * shot_numel_h) * sizeof(TIDE_DTYPE);
+      tide::cuda_check_or_abort(
+          cudaMemcpyAsync(ex_prev, ex, field_bytes, cudaMemcpyDeviceToDevice,
+                          stream_compute),
+          __FILE__, __LINE__);
+      tide::cuda_check_or_abort(
+          cudaMemcpyAsync(ey_prev, ey, field_bytes, cudaMemcpyDeviceToDevice,
+                          stream_compute),
+          __FILE__, __LINE__);
+      tide::cuda_check_or_abort(
+          cudaMemcpyAsync(ez_prev, ez, field_bytes, cudaMemcpyDeviceToDevice,
+                          stream_compute),
+          __FILE__, __LINE__);
+      forward_kernel_e_debye<<<(unsigned)launch_cfg.blocks_cells,
+                               launch_cfg.threads_cells, 0,
+                               stream_compute>>>(
+          ca,
+          cb,
+          debye_cp,
+          ex,
+          ey,
+          ez,
+          hx,
+          hy,
+          hz,
+          m_hy_z,
+          m_hz_y,
+          m_hz_x,
+          m_hx_z,
+          m_hx_y,
+          m_hy_x,
+          pol_ex,
+          pol_ey,
+          pol_ez,
+          ex_prev,
+          ey_prev,
+          ez_prev,
+          az,
+          bz,
+          ay,
+          by,
+          ax,
+          bx,
+          kz,
+          ky,
+          kx,
+          n_poles,
+          device_config);
+    } else {
+      forward_kernel_e<<<(unsigned)launch_cfg.blocks_cells,
+                         launch_cfg.threads_cells, 0, stream_compute>>>(
+          ca, cb, ex, ey, ez, hx, hy, hz, m_hy_z, m_hz_y, m_hz_x, m_hx_z,
+          m_hx_y, m_hy_x, az, bz, ay, by, ax, bx, kz, ky, kx, device_config);
+    }
+
+    if (n_sources_per_shot_h > 0 && f != nullptr && sources_i != nullptr) {
+      add_sources_component<<<(unsigned)launch_cfg.blocks_sources,
+                              launch_cfg.threads_sr, 0, stream_compute>>>(
+          source_field,
+          f + t * n_shots_h * n_sources_per_shot_h,
+          sources_i,
+          device_config);
+    }
+
+    if (has_dispersion) {
+      int64_t const total_pol = n_shots_h * n_poles * shot_numel_h;
+      int64_t const blocks_pol =
+          total_pol > 0 ? (total_pol + launch_cfg.threads_cells - 1) /
+                              launch_cfg.threads_cells
+                        : 1;
+      update_polarization_debye_3d<<<(unsigned)blocks_pol,
+                                     launch_cfg.threads_cells, 0,
+                                     stream_compute>>>(
+          ex_prev, ex, debye_a, debye_b, pol_ex, n_poles, device_config);
+      update_polarization_debye_3d<<<(unsigned)blocks_pol,
+                                     launch_cfg.threads_cells, 0,
+                                     stream_compute>>>(
+          ey_prev, ey, debye_a, debye_b, pol_ey, n_poles, device_config);
+      update_polarization_debye_3d<<<(unsigned)blocks_pol,
+                                     launch_cfg.threads_cells, 0,
+                                     stream_compute>>>(
+          ez_prev, ez, debye_a, debye_b, pol_ez, n_poles, device_config);
+    }
+
+    if (n_receivers_per_shot_h > 0 && r != nullptr && receivers_i != nullptr) {
+      record_receivers_component<<<(unsigned)launch_cfg.blocks_receivers,
+                                   launch_cfg.threads_sr, 0,
+                                   stream_compute>>>(
+          r + t * n_shots_h * n_receivers_per_shot_h,
+          receiver_field,
+          receivers_i,
+          device_config);
+    }
+  }
+
+  tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
+}
+
 
 extern "C" void FUNC(forward)(
     TIDE_DTYPE const *const ca,
@@ -3090,306 +3677,56 @@ extern "C" void FUNC(forward)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
-    void *const compute_stream_handle) {
-  (void)dt_h;
-  (void)step_ratio_h;
-  (void)execution_backend;
-
-  cudaSetDevice((int)device);
-  cudaStream_t const stream_compute =
-      resolve_cuda_stream(compute_stream_handle);
-
-  int64_t const shot_numel_h = nz_h * ny_h * nx_h;
-  set_constants(
-      rdz_h,
-      rdy_h,
-      rdx_h,
-      n_shots_h,
-      nz_h,
-      ny_h,
-      nx_h,
-      shot_numel_h,
-      n_sources_per_shot_h,
-      n_receivers_per_shot_h,
-      pml_z0_h,
-      pml_y0_h,
-      pml_x0_h,
-      pml_z1_h,
-      pml_y1_h,
-      pml_x1_h,
-      ca_batched_h,
-      cb_batched_h,
-      cq_batched_h,
-      true);
-
-  TIDE_DTYPE *source_field = ey;
-  if (source_component == 0) {
-    source_field = ex;
-  } else if (source_component == 2) {
-    source_field = ez;
-  }
-
-  TIDE_DTYPE const *receiver_field = ey;
-  if (receiver_component == 0) {
-    receiver_field = ex;
-  } else if (receiver_component == 2) {
-    receiver_field = ez;
-  }
-
-  ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
-      n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
-
-
-  for (int64_t t = start_t; t < start_t + nt; ++t) {
-    forward_kernel_h<<<launch_cfg.cell_grid, launch_cfg.cell_block, 0,
-                       stream_compute>>>(
-        cq,
-        ex,
-        ey,
-        ez,
-        hx,
-        hy,
-        hz,
-        m_ey_z,
-        m_ez_y,
-        m_ez_x,
-        m_ex_z,
-        m_ex_y,
-        m_ey_x,
-        azh,
-        bzh,
-        ayh,
-        byh,
-        axh,
-        bxh,
-        kzh,
-        kyh,
-        kxh);
-
-    if (has_dispersion) {
-      size_t const field_bytes =
-          (size_t)(n_shots_h * shot_numel_h) * sizeof(TIDE_DTYPE);
-      tide::cuda_check_or_abort(
-          cudaMemcpyAsync(ex_prev, ex, field_bytes, cudaMemcpyDeviceToDevice,
-                          stream_compute),
-          __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaMemcpyAsync(ey_prev, ey, field_bytes, cudaMemcpyDeviceToDevice,
-                          stream_compute),
-          __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaMemcpyAsync(ez_prev, ez, field_bytes, cudaMemcpyDeviceToDevice,
-                          stream_compute),
-          __FILE__, __LINE__);
-      forward_kernel_e_debye<<<launch_cfg.cell_grid,
-                               launch_cfg.cell_block, 0,
-                               stream_compute>>>(
-          ca,
-          cb,
-          debye_cp,
-          ex,
-          ey,
-          ez,
-          hx,
-          hy,
-          hz,
-          m_hy_z,
-          m_hz_y,
-          m_hz_x,
-          m_hx_z,
-          m_hx_y,
-          m_hy_x,
-          pol_ex,
-          pol_ey,
-          pol_ez,
-          ex_prev,
-          ey_prev,
-          ez_prev,
-          az,
-          bz,
-          ay,
-          by,
-          ax,
-          bx,
-          kz,
-          ky,
-          kx,
-          n_poles);
-    } else {
-      forward_kernel_e<<<launch_cfg.cell_grid, launch_cfg.cell_block, 0,
-                         stream_compute>>>(
-          ca,
-          cb,
-          ex,
-          ey,
-          ez,
-          hx,
-          hy,
-          hz,
-          m_hy_z,
-          m_hz_y,
-          m_hz_x,
-          m_hx_z,
-          m_hx_y,
-          m_hy_x,
-          az,
-          bz,
-          ay,
-          by,
-          ax,
-          bx,
-          kz,
-          ky,
-          kx);
-    }
-
-    if (n_sources_per_shot_h > 0 && f != nullptr && sources_i != nullptr) {
-      add_sources_component<<<(unsigned)launch_cfg.blocks_sources,
-                              launch_cfg.threads_sr, 0, stream_compute>>>(
-          source_field,
-          f + t * n_shots_h * n_sources_per_shot_h,
-          sources_i);
-    }
-
-    if (has_dispersion) {
-      int64_t const total_pol = n_shots_h * n_poles * shot_numel_h;
-      int64_t const blocks_pol =
-          total_pol > 0 ? (total_pol + launch_cfg.threads_cells - 1) /
-                              launch_cfg.threads_cells
-                        : 1;
-      update_polarization_debye_3d<<<(unsigned)blocks_pol,
-                                     launch_cfg.threads_cells, 0,
-                                     stream_compute>>>(
-          ex_prev, ex, debye_a, debye_b, pol_ex, n_poles);
-      update_polarization_debye_3d<<<(unsigned)blocks_pol,
-                                     launch_cfg.threads_cells, 0,
-                                     stream_compute>>>(
-          ey_prev, ey, debye_a, debye_b, pol_ey, n_poles);
-      update_polarization_debye_3d<<<(unsigned)blocks_pol,
-                                     launch_cfg.threads_cells, 0,
-                                     stream_compute>>>(
-          ez_prev, ez, debye_a, debye_b, pol_ez, n_poles);
-    }
-
-    if (n_receivers_per_shot_h > 0 && r != nullptr && receivers_i != nullptr) {
-      record_receivers_component<<<(unsigned)launch_cfg.blocks_receivers,
-                                   launch_cfg.threads_sr, 0,
-                                   stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h,
-          receiver_field,
-          receivers_i);
-    }
-  }
-
-  tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
-}
-
-
-extern "C" void FUNC(forward_with_storage)(
-    TIDE_DTYPE const *const ca,
-    TIDE_DTYPE const *const cb,
-    TIDE_DTYPE const *const cq,
-    TIDE_DTYPE const *const f,
-    TIDE_DTYPE *const ex,
-    TIDE_DTYPE *const ey,
-    TIDE_DTYPE *const ez,
-    TIDE_DTYPE *const hx,
-    TIDE_DTYPE *const hy,
-    TIDE_DTYPE *const hz,
-    TIDE_DTYPE *const m_hz_y,
-    TIDE_DTYPE *const m_hy_z,
-    TIDE_DTYPE *const m_hx_z,
-    TIDE_DTYPE *const m_hz_x,
-    TIDE_DTYPE *const m_hy_x,
-    TIDE_DTYPE *const m_hx_y,
-    TIDE_DTYPE *const m_ey_z,
-    TIDE_DTYPE *const m_ez_y,
-    TIDE_DTYPE *const m_ez_x,
-    TIDE_DTYPE *const m_ex_z,
-    TIDE_DTYPE *const m_ex_y,
-    TIDE_DTYPE *const m_ey_x,
-    TIDE_DTYPE *const r,
-    TIDE_DTYPE *const store_1,
-    TIDE_DTYPE *const store_2,
-    char **store_filenames_1,
-    TIDE_DTYPE *const store_3,
-    TIDE_DTYPE *const store_4,
-    char **store_filenames_2,
-    TIDE_DTYPE *const store_5,
-    TIDE_DTYPE *const store_6,
-    char **store_filenames_3,
-    TIDE_DTYPE *const store_7,
-    TIDE_DTYPE *const store_8,
-    char **store_filenames_4,
-    TIDE_DTYPE *const store_9,
-    TIDE_DTYPE *const store_10,
-    char **store_filenames_5,
-    TIDE_DTYPE *const store_11,
-    TIDE_DTYPE *const store_12,
-    char **store_filenames_6,
-    TIDE_DTYPE const *const az,
-    TIDE_DTYPE const *const bz,
-    TIDE_DTYPE const *const azh,
-    TIDE_DTYPE const *const bzh,
-    TIDE_DTYPE const *const ay,
-    TIDE_DTYPE const *const by,
-    TIDE_DTYPE const *const ayh,
-    TIDE_DTYPE const *const byh,
-    TIDE_DTYPE const *const ax,
-    TIDE_DTYPE const *const bx,
-    TIDE_DTYPE const *const axh,
-    TIDE_DTYPE const *const bxh,
-    TIDE_DTYPE const *const kz,
-    TIDE_DTYPE const *const kzh,
-    TIDE_DTYPE const *const ky,
-    TIDE_DTYPE const *const kyh,
-    TIDE_DTYPE const *const kx,
-    TIDE_DTYPE const *const kxh,
-    int64_t const *const sources_i,
-    int64_t const *const receivers_i,
-    TIDE_DTYPE const rdz_h,
-    TIDE_DTYPE const rdy_h,
-    TIDE_DTYPE const rdx_h,
-    TIDE_DTYPE const dt_h,
-    int64_t const nt,
-    int64_t const n_shots_h,
-    int64_t const nz_h,
-    int64_t const ny_h,
-    int64_t const nx_h,
-    int64_t const n_sources_per_shot_h,
-    int64_t const n_receivers_per_shot_h,
-    int64_t const step_ratio_h,
-    int64_t const storage_mode,
-    int64_t const storage_format_h,
-    int64_t const shot_bytes_uncomp,
-    bool const ca_requires_grad,
-    bool const cb_requires_grad,
-    bool const ca_batched_h,
-    bool const cb_batched_h,
-    bool const cq_batched_h,
-    int64_t const start_t,
-    int64_t const pml_z0_h,
-    int64_t const pml_y0_h,
-    int64_t const pml_x0_h,
-    int64_t const pml_z1_h,
-    int64_t const pml_y1_h,
-    int64_t const pml_x1_h,
-    int64_t const source_component,
-    int64_t const receiver_component,
-    int64_t const n_threads,
-    int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle,
-    void *const storage_stream_handle) {
+    TideForwardStorage const *const storage) {
+  if (storage == nullptr) {
+    FUNC(forward_no_storage)(
+        ca, cb, cq, f, ex, ey, ez, hx, hy, hz, m_hz_y, m_hy_z, m_hx_z,
+        m_hz_x, m_hy_x, m_hx_y, m_ey_z, m_ez_y, m_ez_x, m_ex_z, m_ex_y,
+        m_ey_x, debye_a, debye_b, debye_cp, pol_ex, pol_ey, pol_ez, ex_prev,
+        ey_prev, ez_prev, r, n_poles, az, bz, azh, bzh, ay, by, ayh, byh, ax,
+        bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh, sources_i, receivers_i,
+        rdz_h, rdy_h, rdx_h, dt_h, nt, n_shots_h, nz_h, ny_h, nx_h,
+        n_sources_per_shot_h, n_receivers_per_shot_h, step_ratio_h,
+        has_dispersion, ca_batched_h, cb_batched_h, cq_batched_h, start_t,
+        pml_z0_h, pml_y0_h, pml_x0_h, pml_z1_h, pml_y1_h, pml_x1_h,
+        source_component, receiver_component, n_threads, device,
+        compute_stream_handle);
+    return;
+  }
+  if (has_dispersion) {
+    fprintf(stderr, "EM3D dispersion with snapshot storage is unsupported\n");
+    abort();
+  }
+  TIDE_DTYPE *const store_1 = (TIDE_DTYPE *)storage->slots[0].store_1;
+  TIDE_DTYPE *const store_2 = (TIDE_DTYPE *)storage->slots[0].store_3;
+  char **const store_filenames_1 = (char **)storage->slots[0].filenames;
+  TIDE_DTYPE *const store_3 = (TIDE_DTYPE *)storage->slots[1].store_1;
+  TIDE_DTYPE *const store_4 = (TIDE_DTYPE *)storage->slots[1].store_3;
+  char **const store_filenames_2 = (char **)storage->slots[1].filenames;
+  TIDE_DTYPE *const store_5 = (TIDE_DTYPE *)storage->slots[2].store_1;
+  TIDE_DTYPE *const store_6 = (TIDE_DTYPE *)storage->slots[2].store_3;
+  char **const store_filenames_3 = (char **)storage->slots[2].filenames;
+  TIDE_DTYPE *const store_7 = (TIDE_DTYPE *)storage->slots[3].store_1;
+  TIDE_DTYPE *const store_8 = (TIDE_DTYPE *)storage->slots[3].store_3;
+  char **const store_filenames_4 = (char **)storage->slots[3].filenames;
+  TIDE_DTYPE *const store_9 = (TIDE_DTYPE *)storage->slots[4].store_1;
+  TIDE_DTYPE *const store_10 = (TIDE_DTYPE *)storage->slots[4].store_3;
+  char **const store_filenames_5 = (char **)storage->slots[4].filenames;
+  TIDE_DTYPE *const store_11 = (TIDE_DTYPE *)storage->slots[5].store_1;
+  TIDE_DTYPE *const store_12 = (TIDE_DTYPE *)storage->slots[5].store_3;
+  char **const store_filenames_6 = (char **)storage->slots[5].filenames;
+  int64_t const storage_mode = storage->mode;
+  int64_t const storage_format_h = storage->format;
+  int64_t const shot_bytes_uncomp = storage->shot_bytes_uncomp;
+  bool const ca_requires_grad = storage->ca_requires_grad;
+  bool const cb_requires_grad = storage->cb_requires_grad;
+  void *const storage_stream_handle = storage->stream;
   (void)dt_h;
 
   cudaSetDevice((int)device);
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = nz_h * ny_h * nx_h;
   int64_t const step_ratio_eff = step_ratio_h > 0 ? step_ratio_h : 1;
@@ -3403,18 +3740,8 @@ extern "C" void FUNC(forward_with_storage)(
       (storage_mode == STORAGE_DEVICE) &&
       ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
        (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
-  bool const host_backed_storage =
-      (storage_mode == STORAGE_CPU || storage_mode == STORAGE_DISK) &&
-      ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
-       (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
-  bool const eonly_snapshot =
-      execution_backend == 1 && storage_direct && step_ratio_eff == 1 &&
-      ca_requires_grad && cb_requires_grad;
-  bool const use_storage_pipeline =
-      host_backed_storage && (ca_requires_grad || cb_requires_grad) &&
-      stream_storage != nullptr && stream_storage != stream_compute;
 
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -3452,61 +3779,19 @@ extern "C" void FUNC(forward_with_storage)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
+
 
   void *const device_stores[6] = {store_1, store_3, store_5,
                                   store_7, store_9, store_11};
-  void *const host_stores[6] = {store_2, store_4, store_6,
-                                store_8, store_10, store_12};
-  char **const store_filenames[6] = {store_filenames_1, store_filenames_2,
-                                     store_filenames_3, store_filenames_4,
-                                     store_filenames_5, store_filenames_6};
-  bool const component_required[6] = {ca_requires_grad, ca_requires_grad,
-                                      ca_requires_grad,
-                                      cb_requires_grad && !eonly_snapshot,
-                                      cb_requires_grad && !eonly_snapshot,
-                                      cb_requires_grad && !eonly_snapshot};
-  void *async_disk_handles[6] = {};
-  if (storage_mode == STORAGE_DISK) {
-    for (int i = 0; i < 6; ++i) {
-      if (component_required[i] && store_filenames[i] != nullptr) {
-        async_disk_handles[i] =
-            storage_async_disk_open(store_filenames[i][0], true, NUM_BUFFERS);
-      }
-    }
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(storage_done_events.events[i], stream_storage),
-          __FILE__, __LINE__);
-    }
-  }
 
   for (int64_t t = start_t; t < start_t + nt; ++t) {
     bool const do_store =
-        (storage_direct || host_backed_storage) && ((t % step_ratio_eff) == 0);
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    if (do_store && use_storage_pipeline) {
-      slot = (int)((t / step_ratio_eff) % NUM_BUFFERS);
-      slot_storage_done = storage_done_events.events[slot];
-      slot_compute_done = compute_done_events.events[slot];
-      tide::cuda_check_or_abort(
-          cudaStreamWaitEvent(stream_compute, slot_storage_done, 0), __FILE__,
-          __LINE__);
-    }
+        storage_direct && ((t % step_ratio_eff) == 0);
 
-    forward_kernel_h<<<launch_cfg.cell_grid, launch_cfg.cell_block, 0,
-                       stream_compute>>>(
+    forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
+                       launch_cfg.threads_cells, 0, stream_compute>>>(
         cq,
         ex,
         ey,
@@ -3528,14 +3813,13 @@ extern "C" void FUNC(forward_with_storage)(
         bxh,
         kzh,
         kyh,
-        kxh);
+        kxh,
+        device_config);
 
     if (do_store) {
       int64_t const store_idx = t / step_ratio_eff;
-      size_t const device_offset = ring_storage_offset_bytes(
-          store_idx, storage_mode, bytes_per_step_store);
-      size_t const host_offset = cpu_linear_storage_offset_bytes(
-          store_idx, storage_mode, bytes_per_step_store);
+      size_t const device_offset =
+          storage_offset_bytes(store_idx, bytes_per_step_store);
       void *const ex_store_t =
           (ca_requires_grad && device_stores[0] != nullptr)
               ? reinterpret_cast<void *>(
@@ -3552,24 +3836,25 @@ extern "C" void FUNC(forward_with_storage)(
                     reinterpret_cast<uint8_t *>(device_stores[2]) + device_offset)
               : nullptr;
       void *const curl_x_store_t =
-          (cb_requires_grad && !eonly_snapshot && device_stores[3] != nullptr)
+          (cb_requires_grad && device_stores[3] != nullptr)
               ? reinterpret_cast<void *>(
                     reinterpret_cast<uint8_t *>(device_stores[3]) + device_offset)
               : nullptr;
       void *const curl_y_store_t =
-          (cb_requires_grad && !eonly_snapshot && device_stores[4] != nullptr)
+          (cb_requires_grad && device_stores[4] != nullptr)
               ? reinterpret_cast<void *>(
                     reinterpret_cast<uint8_t *>(device_stores[4]) + device_offset)
               : nullptr;
       void *const curl_z_store_t =
-          (cb_requires_grad && !eonly_snapshot && device_stores[5] != nullptr)
+          (cb_requires_grad && device_stores[5] != nullptr)
               ? reinterpret_cast<void *>(
                     reinterpret_cast<uint8_t *>(device_stores[5]) + device_offset)
               : nullptr;
 
       if (storage_bf16) {
         forward_kernel_e_with_storage<__nv_bfloat16>
-            <<<launch_cfg.cell_grid, launch_cfg.cell_block, 0, stream_compute>>>(
+            <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
+               stream_compute>>>(
                 ca,
                 cb,
                 ex,
@@ -3600,10 +3885,13 @@ extern "C" void FUNC(forward_with_storage)(
                 reinterpret_cast<__nv_bfloat16 *>(curl_y_store_t),
                 reinterpret_cast<__nv_bfloat16 *>(curl_z_store_t),
                 ca_requires_grad,
-                cb_requires_grad && !eonly_snapshot);
+                cb_requires_grad,
+                dt_h,
+                device_config);
       } else {
         forward_kernel_e_with_storage<TIDE_DTYPE>
-            <<<launch_cfg.cell_grid, launch_cfg.cell_block, 0, stream_compute>>>(
+            <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
+               stream_compute>>>(
                 ca,
                 cb,
                 ex,
@@ -3634,65 +3922,14 @@ extern "C" void FUNC(forward_with_storage)(
                 reinterpret_cast<TIDE_DTYPE *>(curl_y_store_t),
                 reinterpret_cast<TIDE_DTYPE *>(curl_z_store_t),
                 ca_requires_grad,
-                cb_requires_grad && !eonly_snapshot);
+                cb_requires_grad,
+                dt_h,
+                device_config);
       }
 
-      if (host_backed_storage) {
-        cudaStream_t save_stream = stream_compute;
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-              __LINE__);
-          tide::cuda_check_or_abort(
-              cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-              __FILE__, __LINE__);
-          save_stream = stream_storage;
-        }
-
-        void *const current_device[6] = {ex_store_t, ey_store_t, ez_store_t,
-                                         curl_x_store_t, curl_y_store_t,
-                                         curl_z_store_t};
-        for (int i = 0; i < 6; ++i) {
-          if (!component_required[i] || current_device[i] == nullptr ||
-              host_stores[i] == nullptr) {
-            continue;
-          }
-          void *const current_host =
-              reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[i]) +
-                                       host_offset);
-          if (storage_mode == STORAGE_DISK) {
-            int64_t const file_offset =
-                store_idx * (int64_t)bytes_per_step_store;
-            storage_async_disk_wait_slot(async_disk_handles[i], slot);
-            tide::cuda_check_or_abort(
-                cudaMemcpyAsync(current_host, current_device[i],
-                                bytes_per_step_store, cudaMemcpyDeviceToHost,
-                                save_stream),
-                __FILE__, __LINE__);
-            cudaEvent_t ready_event = nullptr;
-            tide::cuda_check_or_abort(
-                cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-                __FILE__, __LINE__);
-            tide::cuda_check_or_abort(
-                cudaEventRecord(ready_event, save_stream), __FILE__, __LINE__);
-            storage_async_disk_enqueue_write(
-                async_disk_handles[i], slot, current_host, bytes_per_step_store,
-                file_offset, ready_event);
-          } else {
-            storage_copy_snapshot_d2h(current_device[i], current_host,
-                                      (size_t)shot_bytes_uncomp,
-                                      (size_t)n_shots_h, save_stream);
-          }
-        }
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_storage_done, save_stream), __FILE__,
-              __LINE__);
-        }
-      }
     } else {
-      forward_kernel_e<<<launch_cfg.cell_grid, launch_cfg.cell_block, 0,
-                         stream_compute>>>(
+      forward_kernel_e<<<(unsigned)launch_cfg.blocks_cells,
+                         launch_cfg.threads_cells, 0, stream_compute>>>(
           ca,
           cb,
           ex,
@@ -3715,7 +3952,8 @@ extern "C" void FUNC(forward_with_storage)(
           bx,
           kz,
           ky,
-          kx);
+          kx,
+          device_config);
     }
 
     if (n_sources_per_shot_h > 0 && f != nullptr && sources_i != nullptr) {
@@ -3723,43 +3961,20 @@ extern "C" void FUNC(forward_with_storage)(
                               launch_cfg.threads_sr, 0, stream_compute>>>(
           source_field,
           f + t * n_shots_h * n_sources_per_shot_h,
-          sources_i);
+          sources_i,
+          device_config);
     }
     if (n_receivers_per_shot_h > 0 && r != nullptr && receivers_i != nullptr) {
       record_receivers_component<<<(unsigned)launch_cfg.blocks_receivers,
                                    launch_cfg.threads_sr, 0, stream_compute>>>(
           r + t * n_shots_h * n_receivers_per_shot_h,
           receiver_field,
-          receivers_i);
+          receivers_i,
+          device_config);
     }
   }
 
-  if (eonly_snapshot && store_7 != nullptr && store_9 != nullptr &&
-      store_11 != nullptr) {
-    if (storage_bf16) {
-      store_final_e_3d<__nv_bfloat16>
-          <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-             stream_compute>>>(
-              ex,
-              ey,
-              ez,
-              reinterpret_cast<__nv_bfloat16 *>(store_7),
-              reinterpret_cast<__nv_bfloat16 *>(store_9),
-              reinterpret_cast<__nv_bfloat16 *>(store_11));
-    } else {
-      store_final_e_3d<TIDE_DTYPE>
-          <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-             stream_compute>>>(ex, ey, ez, store_7, store_9, store_11);
-    }
-  }
 
-  if (use_storage_pipeline) {
-    tide::cuda_check_or_abort(cudaStreamSynchronize(stream_storage), __FILE__,
-                              __LINE__);
-  }
-  for (void *&handle : async_disk_handles) {
-    storage_async_disk_close(handle);
-  }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
 }
@@ -3856,19 +4071,17 @@ extern "C" void FUNC(born_forward)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle) {
   (void)dt_h;
   (void)step_ratio_h;
   (void)n_threads;
-  (void)execution_backend;
 
   cudaSetDevice((int)device);
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
 
   int64_t const shot_numel_h = nz_h * ny_h * nx_h;
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -3912,7 +4125,7 @@ extern "C" void FUNC(born_forward)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
 
   for (int64_t t = start_t; t < start_t + nt; ++t) {
     forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
@@ -3938,7 +4151,8 @@ extern "C" void FUNC(born_forward)(
         bxh,
         kzh,
         kyh,
-        kxh);
+        kxh,
+        device_config);
 
     born_forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
                             launch_cfg.threads_cells, 0, stream_compute>>>(
@@ -3963,7 +4177,8 @@ extern "C" void FUNC(born_forward)(
         bxh,
         kzh,
         kyh,
-        kxh);
+        kxh,
+        device_config);
 
     born_forward_kernel_e<<<(unsigned)launch_cfg.blocks_cells,
                             launch_cfg.threads_cells, 0, stream_compute>>>(
@@ -4003,7 +4218,8 @@ extern "C" void FUNC(born_forward)(
         bx,
         kz,
         ky,
-        kx);
+        kx,
+        device_config);
 
     if (n_sources_per_shot_h > 0 && sources_i != nullptr) {
       if (f0 != nullptr) {
@@ -4011,14 +4227,16 @@ extern "C" void FUNC(born_forward)(
                                 launch_cfg.threads_sr, 0, stream_compute>>>(
             source_field_bg,
             f0 + t * n_shots_h * n_sources_per_shot_h,
-            sources_i);
+            sources_i,
+            device_config);
       }
       if (df != nullptr) {
         add_sources_component<<<(unsigned)launch_cfg.blocks_sources,
                                 launch_cfg.threads_sr, 0, stream_compute>>>(
             source_field_sc,
             df + t * n_shots_h * n_sources_per_shot_h,
-            sources_i);
+            sources_i,
+            device_config);
       }
     }
 
@@ -4027,7 +4245,8 @@ extern "C" void FUNC(born_forward)(
                                    launch_cfg.threads_sr, 0, stream_compute>>>(
           r + t * n_shots_h * n_receivers_per_shot_h,
           receiver_field_sc,
-          receivers_i);
+          receivers_i,
+          device_config);
     }
     if (n_receivers_per_shot_h > 0 && background_r != nullptr &&
         receivers_i != nullptr) {
@@ -4035,7 +4254,8 @@ extern "C" void FUNC(born_forward)(
                                    launch_cfg.threads_sr, 0, stream_compute>>>(
           background_r + t * n_shots_h * n_receivers_per_shot_h,
           receiver_field_bg,
-          receivers_i);
+          receivers_i,
+          device_config);
     }
   }
 
@@ -4163,12 +4383,10 @@ extern "C" void FUNC(born_forward_with_storage)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle,
     void *const storage_stream_handle) {
   (void)dt_h;
   (void)n_threads;
-  (void)execution_backend;
   (void)storage_stream_handle;
   (void)store_2;
   (void)store_filenames_1;
@@ -4200,7 +4418,7 @@ extern "C" void FUNC(born_forward_with_storage)(
       ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
        (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
 
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -4244,16 +4462,13 @@ extern "C" void FUNC(born_forward_with_storage)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
 
   for (int64_t t = start_t; t < start_t + nt; ++t) {
     bool const do_store = storage_direct && ((t % step_ratio_eff) == 0);
     int64_t const store_idx = do_store ? (t / step_ratio_eff) : 0;
-    size_t const device_offset = do_store
-                                     ? ring_storage_offset_bytes(
-                                           store_idx, storage_mode,
-                                           bytes_per_step_store)
-                                     : 0;
+    size_t const device_offset =
+        do_store ? storage_offset_bytes(store_idx, bytes_per_step_store) : 0;
 
     forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
                        launch_cfg.threads_cells, 0, stream_compute>>>(
@@ -4278,7 +4493,8 @@ extern "C" void FUNC(born_forward_with_storage)(
         bxh,
         kzh,
         kyh,
-        kxh);
+        kxh,
+        device_config);
 
     born_forward_kernel_h<<<(unsigned)launch_cfg.blocks_cells,
                             launch_cfg.threads_cells, 0, stream_compute>>>(
@@ -4303,7 +4519,8 @@ extern "C" void FUNC(born_forward_with_storage)(
         bxh,
         kzh,
         kyh,
-        kxh);
+        kxh,
+        device_config);
 
     if (do_store) {
       void *const ex_store_t =
@@ -4403,7 +4620,8 @@ extern "C" void FUNC(born_forward_with_storage)(
                 reinterpret_cast<__nv_bfloat16 *>(dcurl_y_store_t),
                 reinterpret_cast<__nv_bfloat16 *>(dcurl_z_store_t),
                 ca_requires_grad,
-                cb_requires_grad);
+                cb_requires_grad,
+                device_config);
       } else {
         born_forward_kernel_e_with_storage<TIDE_DTYPE>
             <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
@@ -4458,7 +4676,8 @@ extern "C" void FUNC(born_forward_with_storage)(
                 reinterpret_cast<TIDE_DTYPE *>(dcurl_y_store_t),
                 reinterpret_cast<TIDE_DTYPE *>(dcurl_z_store_t),
                 ca_requires_grad,
-                cb_requires_grad);
+                cb_requires_grad,
+                device_config);
       }
     } else {
       born_forward_kernel_e<<<(unsigned)launch_cfg.blocks_cells,
@@ -4499,7 +4718,8 @@ extern "C" void FUNC(born_forward_with_storage)(
           bx,
           kz,
           ky,
-          kx);
+          kx,
+          device_config);
     }
 
     if (n_sources_per_shot_h > 0 && sources_i != nullptr) {
@@ -4508,14 +4728,16 @@ extern "C" void FUNC(born_forward_with_storage)(
                                 launch_cfg.threads_sr, 0, stream_compute>>>(
             source_field_bg,
             f0 + t * n_shots_h * n_sources_per_shot_h,
-            sources_i);
+            sources_i,
+            device_config);
       }
       if (df != nullptr) {
         add_sources_component<<<(unsigned)launch_cfg.blocks_sources,
                                 launch_cfg.threads_sr, 0, stream_compute>>>(
             source_field_sc,
             df + t * n_shots_h * n_sources_per_shot_h,
-            sources_i);
+            sources_i,
+            device_config);
       }
     }
 
@@ -4524,7 +4746,8 @@ extern "C" void FUNC(born_forward_with_storage)(
                                    launch_cfg.threads_sr, 0, stream_compute>>>(
           r + t * n_shots_h * n_receivers_per_shot_h,
           receiver_field_sc,
-          receivers_i);
+          receivers_i,
+          device_config);
     }
     if (n_receivers_per_shot_h > 0 && background_r != nullptr &&
         receivers_i != nullptr) {
@@ -4532,7 +4755,8 @@ extern "C" void FUNC(born_forward_with_storage)(
                                    launch_cfg.threads_sr, 0, stream_compute>>>(
           background_r + t * n_shots_h * n_receivers_per_shot_h,
           receiver_field_bg,
-          receivers_i);
+          receivers_i,
+          device_config);
     }
   }
 
@@ -4640,15 +4864,12 @@ extern "C" void FUNC(backward)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle,
     void *const storage_stream_handle) {
   cudaSetDevice((int)device);
   (void)n_threads;
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = nz_h * ny_h * nx_h;
   int64_t const step_ratio_eff = step_ratio_h > 0 ? step_ratio_h : 1;
@@ -4662,24 +4883,8 @@ extern "C" void FUNC(backward)(
       (storage_mode == STORAGE_DEVICE) &&
       ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
        (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
-  bool const host_backed_storage =
-      (storage_mode == STORAGE_CPU || storage_mode == STORAGE_DISK) &&
-      ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
-       (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
-  bool const eonly_snapshot =
-      execution_backend == 1 && storage_direct && step_ratio_eff == 1 &&
-      ca_requires_grad && cb_requires_grad;
-  bool const use_storage_pipeline =
-      host_backed_storage && (ca_requires_grad || cb_requires_grad) &&
-      stream_storage != nullptr && stream_storage != stream_compute;
-  bool const reduce_grad_ca =
-      ca_requires_grad && !ca_batched_h && grad_ca != nullptr &&
-      grad_ca_shot != nullptr;
-  bool const reduce_grad_cb =
-      cb_requires_grad && !cb_batched_h && grad_cb != nullptr &&
-      grad_cb_shot != nullptr;
 
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -4717,7 +4922,10 @@ extern "C" void FUNC(backward)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
+  int64_t const blocks_memory = pml_shell_blocks_3d(
+      n_shots_h, nz_h, ny_h, nx_h, pml_z0_h, pml_y0_h, pml_x0_h, pml_z1_h,
+      pml_y1_h, pml_x1_h, launch_cfg.threads_cells);
   int64_t const pml_z1_compact = pml_z1_h > pml_z0_h ? pml_z1_h - 1 : pml_z0_h;
   int64_t const pml_y1_compact = pml_y1_h > pml_y0_h ? pml_y1_h - 1 : pml_y0_h;
   int64_t const pml_x1_compact = pml_x1_h > pml_x0_h ? pml_x1_h - 1 : pml_x0_h;
@@ -4766,69 +4974,8 @@ extern "C" void FUNC(backward)(
 
   void *const device_stores[6] = {store_1, store_3, store_5,
                                   store_7, store_9, store_11};
-  void *const host_stores[6] = {store_2, store_4, store_6,
-                                store_8, store_10, store_12};
-  char **const store_filenames[6] = {store_filenames_1, store_filenames_2,
-                                     store_filenames_3, store_filenames_4,
-                                     store_filenames_5, store_filenames_6};
-  bool const component_required[6] = {ca_requires_grad, ca_requires_grad,
-                                      ca_requires_grad,
-                                      cb_requires_grad && !eonly_snapshot,
-                                      cb_requires_grad && !eonly_snapshot,
-                                      cb_requires_grad && !eonly_snapshot};
-  void *async_disk_handles[6] = {};
-  if (storage_mode == STORAGE_DISK) {
-    for (int i = 0; i < 6; ++i) {
-      if (component_required[i] && store_filenames[i] != nullptr) {
-        async_disk_handles[i] =
-            storage_async_disk_open(store_filenames[i][0], false, NUM_BUFFERS);
-      }
-    }
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(compute_done_events.events[i], stream_compute),
-          __FILE__, __LINE__);
-    }
-  }
 
-  int64_t const first_store_idx = (start_t - 1) / step_ratio_eff;
-  int64_t const first_t_in_chunk = start_t - nt;
-  int64_t const last_store_idx =
-      (first_t_in_chunk + step_ratio_eff - 1) / step_ratio_eff;
-  if (storage_mode == STORAGE_DISK) {
-    int64_t const stored_steps_in_chunk =
-        first_store_idx >= last_store_idx ? (first_store_idx - last_store_idx + 1)
-                                          : 0;
-    int64_t const prefetch_count =
-        tide_min<int64_t>(NUM_BUFFERS, stored_steps_in_chunk);
-    for (int64_t i = 0; i < prefetch_count; ++i) {
-      int64_t const store_idx = first_store_idx - i;
-      int const slot = (int)(store_idx % NUM_BUFFERS);
-      size_t const host_offset = cpu_linear_storage_offset_bytes(
-          store_idx, storage_mode, bytes_per_step_store);
-      int64_t const file_offset = store_idx * (int64_t)bytes_per_step_store;
-      for (int comp = 0; comp < 6; ++comp) {
-        if (!component_required[comp] || host_stores[comp] == nullptr) {
-          continue;
-        }
-        void *const host_ptr =
-            reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[comp]) +
-                                     host_offset);
-        storage_async_disk_enqueue_read(async_disk_handles[comp], slot, host_ptr,
-                                        bytes_per_step_store, file_offset,
-                                        nullptr);
-      }
-    }
-  }
 
   if (zero_grad_on_entry) {
     if (grad_f != nullptr && nt > 0 && n_shots_h > 0 &&
@@ -4868,393 +5015,121 @@ extern "C" void FUNC(backward)(
           __FILE__, __LINE__);
     }
   }
-  if (reduce_grad_ca) {
-    tide::cuda_check_or_abort(
-        cudaMemset(grad_ca_shot, 0,
-                   (size_t)n_shots_h * (size_t)shot_numel_h *
-                       sizeof(TIDE_DTYPE)),
-        __FILE__, __LINE__);
-  }
-  if (reduce_grad_cb) {
-    tide::cuda_check_or_abort(
-        cudaMemset(grad_cb_shot, 0,
-                   (size_t)n_shots_h * (size_t)shot_numel_h *
-                       sizeof(TIDE_DTYPE)),
-        __FILE__, __LINE__);
-  }
+
+
 
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
     bool const do_grad = ((t % step_ratio_eff) == 0);
     bool const grad_ca_step =
-        do_grad && ca_requires_grad &&
-        ((storage_direct && store_1 != nullptr && store_3 != nullptr &&
-          store_5 != nullptr) ||
-         (host_backed_storage && store_1 != nullptr && store_2 != nullptr &&
-          store_3 != nullptr && store_4 != nullptr && store_5 != nullptr &&
-          store_6 != nullptr));
+        do_grad && ca_requires_grad && storage_direct && store_1 != nullptr &&
+        store_3 != nullptr && store_5 != nullptr;
     bool const grad_cb_step =
-        do_grad && cb_requires_grad &&
-        (eonly_snapshot
-             ? (storage_direct && store_1 != nullptr && store_3 != nullptr &&
-                store_5 != nullptr && store_7 != nullptr && store_9 != nullptr &&
-                store_11 != nullptr)
-             : ((storage_direct && store_7 != nullptr && store_9 != nullptr &&
-                 store_11 != nullptr) ||
-                (host_backed_storage && store_7 != nullptr &&
-                 store_8 != nullptr && store_9 != nullptr &&
-                 store_10 != nullptr && store_11 != nullptr &&
-                 store_12 != nullptr)));
+        do_grad && cb_requires_grad && storage_direct && store_7 != nullptr &&
+        store_9 != nullptr && store_11 != nullptr;
     bool const want_load = grad_ca_step || grad_cb_step;
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    cudaStream_t load_stream = stream_compute;
 
     int64_t const store_idx = t / step_ratio_eff;
-    if (want_load) {
-      slot = (int)(store_idx % NUM_BUFFERS);
-      if (use_storage_pipeline) {
-        slot_storage_done = storage_done_events.events[slot];
-        slot_compute_done = compute_done_events.events[slot];
-      }
-    }
 
-    size_t const device_offset = ring_storage_offset_bytes(
-        store_idx, storage_mode, bytes_per_step_store);
-    size_t const host_offset = cpu_linear_storage_offset_bytes(
-        store_idx, storage_mode, bytes_per_step_store);
+    size_t const device_offset =
+        storage_offset_bytes(store_idx, bytes_per_step_store);
 
     void const *const ex_store =
-        (grad_ca_step || (eonly_snapshot && grad_cb_step))
+        grad_ca_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[0]) + device_offset)
             : nullptr;
     void const *const ey_store =
-        (grad_ca_step || (eonly_snapshot && grad_cb_step))
+        grad_ca_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[1]) + device_offset)
             : nullptr;
     void const *const ez_store =
-        (grad_ca_step || (eonly_snapshot && grad_cb_step))
+        grad_ca_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[2]) + device_offset)
             : nullptr;
     void const *const curl_x_store =
-        (grad_cb_step && !eonly_snapshot)
+        grad_cb_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[3]) + device_offset)
             : nullptr;
     void const *const curl_y_store =
-        (grad_cb_step && !eonly_snapshot)
+        grad_cb_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[4]) + device_offset)
             : nullptr;
     void const *const curl_z_store =
-        (grad_cb_step && !eonly_snapshot)
+        grad_cb_step
             ? reinterpret_cast<void const *>(
                   reinterpret_cast<uint8_t *>(device_stores[5]) + device_offset)
             : nullptr;
-    size_t const next_device_offset = ring_storage_offset_bytes(
-        store_idx + 1, storage_mode, bytes_per_step_store);
-    bool const eonly_use_final_next =
-        eonly_snapshot && grad_cb_step && (t + 1 == start_t);
-    void const *const ex_next_store =
-        (eonly_snapshot && grad_cb_step)
-            ? (eonly_use_final_next
-                   ? reinterpret_cast<void const *>(device_stores[3])
-                   : reinterpret_cast<void const *>(
-                         reinterpret_cast<uint8_t *>(device_stores[0]) +
-                         next_device_offset))
-            : nullptr;
-    void const *const ey_next_store =
-        (eonly_snapshot && grad_cb_step)
-            ? (eonly_use_final_next
-                   ? reinterpret_cast<void const *>(device_stores[4])
-                   : reinterpret_cast<void const *>(
-                         reinterpret_cast<uint8_t *>(device_stores[1]) +
-                         next_device_offset))
-            : nullptr;
-    void const *const ez_next_store =
-        (eonly_snapshot && grad_cb_step)
-            ? (eonly_use_final_next
-                   ? reinterpret_cast<void const *>(device_stores[5])
-                   : reinterpret_cast<void const *>(
-                         reinterpret_cast<uint8_t *>(device_stores[2]) +
-                         next_device_offset))
-            : nullptr;
 
-    if (storage_mode == STORAGE_CPU && want_load) {
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      void *const host_ptrs[6] = {
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[0]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[1]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[2]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[3]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[4]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[5]) +
-                                   host_offset),
-      };
-      void const *const device_ptrs[6] = {ex_store,    ey_store,   ez_store,
-                                          curl_x_store, curl_y_store, curl_z_store};
-      for (int i = 0; i < 6; ++i) {
-        if (!component_required[i] || device_ptrs[i] == nullptr ||
-            host_stores[i] == nullptr) {
-          continue;
-        }
-        storage_copy_snapshot_h2d(
-            const_cast<void *>(device_ptrs[i]), host_ptrs[i],
-            (size_t)shot_bytes_uncomp, (size_t)n_shots_h, load_stream);
-      }
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, stream_storage), __FILE__,
-            __LINE__);
-      }
-    } else if (storage_mode == STORAGE_DISK && want_load) {
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      void *const host_ptrs[6] = {
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[0]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[1]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[2]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[3]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[4]) +
-                                   host_offset),
-          reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(host_stores[5]) +
-                                   host_offset),
-      };
-      void const *const device_ptrs[6] = {ex_store,    ey_store,   ez_store,
-                                          curl_x_store, curl_y_store, curl_z_store};
-      for (int i = 0; i < 6; ++i) {
-        if (!component_required[i] || device_ptrs[i] == nullptr ||
-            host_stores[i] == nullptr) {
-          continue;
-        }
-        storage_async_disk_wait_slot(async_disk_handles[i], slot);
-        tide::cuda_check_or_abort(
-            cudaMemcpyAsync(const_cast<void *>(device_ptrs[i]), host_ptrs[i],
-                            bytes_per_step_store, cudaMemcpyHostToDevice,
-                            load_stream),
-            __FILE__, __LINE__);
-      }
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, load_stream), __FILE__,
-            __LINE__);
-      }
-    }
 
     launch_backward_step_3d(
-        n_shots_h * shot_numel_h <= 32768, launch_cfg.blocks_cells,
-        launch_cfg.threads_cells, stream_compute, ca, cb, cq, lambda_ex,
-        lambda_ey, lambda_ez, lambda_hx, lambda_hy, lambda_hz,
-        current_adjoint_memory, next_adjoint_memory, az, bz, azh, bzh, ay, by,
-        ayh, byh, ax, bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh);
-
-    if (n_receivers_per_shot_h > 0 && grad_r != nullptr && receivers_i != nullptr) {
-      add_adjoint_receivers_component<<<(unsigned)launch_cfg.blocks_receivers,
-                                        launch_cfg.threads_sr, 0, stream_compute>>>(
-          lambda_recv_field,
-          grad_r + t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+        n_shots_h * shot_numel_h <= 32768, n_shots_h == 1,
+        launch_cfg.blocks_cells, blocks_memory, launch_cfg.threads_cells,
+        stream_compute, device_config, ca, cb, cq, lambda_ex, lambda_ey,
+        lambda_ez, lambda_hx, lambda_hy, lambda_hz, current_adjoint_memory,
+        next_adjoint_memory, az, bz, azh, bzh, ay, by, ayh, byh, ax, bx, axh,
+        bxh, kz, kzh, ky, kyh, kx, kxh);
+    if (n_receivers_per_shot_h > 0 && grad_r != nullptr &&
+        receivers_i != nullptr) {
+      add_adjoint_receivers_component
+          <<<(unsigned)launch_cfg.blocks_receivers, launch_cfg.threads_sr, 0,
+             stream_compute>>>(
+              lambda_recv_field,
+              grad_r + t * n_shots_h * n_receivers_per_shot_h, receivers_i,
+              device_config);
     }
 
     if (n_sources_per_shot_h > 0 && grad_f != nullptr && sources_i != nullptr) {
-      record_adjoint_at_sources_component<<<(unsigned)launch_cfg.blocks_sources,
-                                            launch_cfg.threads_sr, 0,
-                                            stream_compute>>>(
-          grad_f + t * n_shots_h * n_sources_per_shot_h,
-          lambda_src_field,
-          sources_i);
+      record_adjoint_at_sources_component
+          <<<(unsigned)launch_cfg.blocks_sources, launch_cfg.threads_sr, 0,
+             stream_compute>>>(
+              grad_f + t * n_shots_h * n_sources_per_shot_h, lambda_src_field,
+              sources_i, device_config);
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaStreamWaitEvent(stream_compute, slot_storage_done, 0), __FILE__,
-          __LINE__);
-    }
 
     if (want_load) {
       if (storage_bf16) {
-        if (eonly_snapshot) {
-          coeff_grad_eonly_3d<__nv_bfloat16>
-              <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-                 stream_compute>>>(
-                  lambda_ex,
-                  lambda_ey,
-                  lambda_ez,
-                  ca,
-                  cb,
-                  reinterpret_cast<__nv_bfloat16 const *>(ex_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ey_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ez_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ex_next_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ey_next_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ez_next_store),
-                  grad_ca,
-                  grad_cb,
-                  grad_ca_shot,
-                  grad_cb_shot,
-                  grad_ca_step,
-                  grad_cb_step,
-                  step_ratio_eff);
-        } else {
-          coeff_grad_3d<__nv_bfloat16>
-              <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-                 stream_compute>>>(
-                  lambda_ex,
-                  lambda_ey,
-                  lambda_ez,
-                  reinterpret_cast<__nv_bfloat16 const *>(ex_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ey_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(ez_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(curl_x_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(curl_y_store),
-                  reinterpret_cast<__nv_bfloat16 const *>(curl_z_store),
-                  grad_ca,
-                  grad_cb,
-                  grad_ca_shot,
-                  grad_cb_shot,
-                  grad_ca_step,
-                  grad_cb_step,
-                  step_ratio_eff);
-        }
+        coeff_grad_3d<__nv_bfloat16>
+            <<<(unsigned)launch_cfg.blocks_gradient, launch_cfg.threads_cells,
+               0, stream_compute>>>(
+                lambda_ex, lambda_ey, lambda_ez, cb,
+                reinterpret_cast<__nv_bfloat16 const *>(ex_store),
+                reinterpret_cast<__nv_bfloat16 const *>(ey_store),
+                reinterpret_cast<__nv_bfloat16 const *>(ez_store),
+                reinterpret_cast<__nv_bfloat16 const *>(curl_x_store),
+                reinterpret_cast<__nv_bfloat16 const *>(curl_y_store),
+                reinterpret_cast<__nv_bfloat16 const *>(curl_z_store), grad_ca,
+                grad_cb, grad_ca_step, grad_cb_step, step_ratio_eff,
+                device_config);
       } else {
-        if (eonly_snapshot) {
-          coeff_grad_eonly_3d<TIDE_DTYPE>
-              <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-                 stream_compute>>>(
-                  lambda_ex,
-                  lambda_ey,
-                  lambda_ez,
-                  ca,
-                  cb,
-                  reinterpret_cast<TIDE_DTYPE const *>(ex_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ey_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ez_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ex_next_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ey_next_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ez_next_store),
-                  grad_ca,
-                  grad_cb,
-                  grad_ca_shot,
-                  grad_cb_shot,
-                  grad_ca_step,
-                  grad_cb_step,
-                  step_ratio_eff);
-        } else {
-          coeff_grad_3d<TIDE_DTYPE>
-              <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
-                 stream_compute>>>(
-                  lambda_ex,
-                  lambda_ey,
-                  lambda_ez,
-                  reinterpret_cast<TIDE_DTYPE const *>(ex_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ey_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(ez_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(curl_x_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(curl_y_store),
-                  reinterpret_cast<TIDE_DTYPE const *>(curl_z_store),
-                  grad_ca,
-                  grad_cb,
-                  grad_ca_shot,
-                  grad_cb_shot,
-                  grad_ca_step,
-                  grad_cb_step,
-                  step_ratio_eff);
-        }
+        coeff_grad_3d<TIDE_DTYPE>
+            <<<(unsigned)launch_cfg.blocks_gradient, launch_cfg.threads_cells,
+               0, stream_compute>>>(
+                lambda_ex, lambda_ey, lambda_ez, cb,
+                reinterpret_cast<TIDE_DTYPE const *>(ex_store),
+                reinterpret_cast<TIDE_DTYPE const *>(ey_store),
+                reinterpret_cast<TIDE_DTYPE const *>(ez_store),
+                reinterpret_cast<TIDE_DTYPE const *>(curl_x_store),
+                reinterpret_cast<TIDE_DTYPE const *>(curl_y_store),
+                reinterpret_cast<TIDE_DTYPE const *>(curl_z_store), grad_ca,
+                grad_cb, grad_ca_step, grad_cb_step, step_ratio_eff,
+                device_config);
       }
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-          __LINE__);
-    }
 
-    if (want_load && storage_mode == STORAGE_DISK) {
-      int64_t const future_store_idx = store_idx - NUM_BUFFERS;
-      if (future_store_idx >= last_store_idx) {
-        size_t const future_host_offset = cpu_linear_storage_offset_bytes(
-            future_store_idx, storage_mode, bytes_per_step_store);
-        int64_t const future_file_offset =
-            future_store_idx * (int64_t)bytes_per_step_store;
-        for (int comp = 0; comp < 6; ++comp) {
-          if (!component_required[comp] || host_stores[comp] == nullptr) {
-            continue;
-          }
-          TIDE_DTYPE *const future_host = reinterpret_cast<TIDE_DTYPE *>(
-              reinterpret_cast<uint8_t *>(host_stores[comp]) + future_host_offset);
-          cudaEvent_t ready_event = nullptr;
-          tide::cuda_check_or_abort(
-              cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-              __FILE__, __LINE__);
-          tide::cuda_check_or_abort(
-              cudaEventRecord(ready_event, load_stream), __FILE__, __LINE__);
-          storage_async_disk_enqueue_read(
-              async_disk_handles[comp], slot, future_host, bytes_per_step_store,
-              future_file_offset, ready_event);
-        }
-      }
-    }
   }
+
 
   copy_compact_adjoint_memory_if_needed_3d(
       stream_compute, adjoint_state_sizes, original_adjoint_memory,
       current_adjoint_memory);
-  if (reduce_grad_ca || reduce_grad_cb) {
-    int const threads_reduce = 256;
-    int64_t const blocks_reduce =
-        (shot_numel_h + threads_reduce - 1) / threads_reduce;
-    if (reduce_grad_ca) {
-      combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_ca, grad_ca_shot);
-    }
-    if (reduce_grad_cb) {
-      combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_cb, grad_cb_shot);
-    }
-  }
 
-  if ((grad_eps != nullptr || grad_sigma != nullptr) &&
-      (ca_requires_grad || cb_requires_grad)) {
-    int64_t const total_conv = (ca_batched_h ? n_shots_h : 1) * shot_numel_h;
-    int const threads_conv = 256;
-    int64_t const blocks_conv = (total_conv + threads_conv - 1) / threads_conv;
-    convert_grad_ca_cb_to_eps_sigma_3d<<<(unsigned)blocks_conv, threads_conv, 0,
-                                         stream_compute>>>(
-        ca,
-        cb,
-        grad_ca,
-        grad_cb,
-        grad_eps,
-        grad_sigma,
-        dt_h,
-        ca_requires_grad,
-        cb_requires_grad);
-  }
 
-  for (void *&handle : async_disk_handles) {
-    storage_async_disk_close(handle);
-  }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
 }
@@ -5395,12 +5270,10 @@ extern "C" void FUNC(born_backward_bggrad)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle,
     void *const storage_stream_handle) {
   cudaSetDevice((int)device);
   (void)n_threads;
-  (void)execution_backend;
   (void)storage_stream_handle;
   (void)dt_h;
   (void)f0;
@@ -5454,7 +5327,7 @@ extern "C" void FUNC(born_backward_bggrad)(
       dcb_requires_grad && !cb_batched_h && grad_dcb != nullptr &&
       grad_dcb_shot != nullptr;
 
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -5495,7 +5368,10 @@ extern "C" void FUNC(born_backward_bggrad)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
+  int64_t const blocks_memory = pml_shell_blocks_3d(
+      n_shots_h, nz_h, ny_h, nx_h, pml_z0_h, pml_y0_h, pml_x0_h, pml_z1_h,
+      pml_y1_h, pml_x1_h, launch_cfg.threads_cells);
 
   auto zero_tensor = [&](TIDE_DTYPE *ptr, size_t count) {
     if (ptr == nullptr || count == 0) {
@@ -5648,7 +5524,7 @@ extern "C" void FUNC(born_backward_bggrad)(
 
     int64_t const store_idx = t / step_ratio_eff;
     size_t const device_offset =
-        ring_storage_offset_bytes(store_idx, storage_mode, bytes_per_step_store);
+        storage_offset_bytes(store_idx, bytes_per_step_store);
 
     void const *const ex_store =
         (grad_ca_step || grad_dca_step)
@@ -5719,15 +5595,6 @@ extern "C" void FUNC(born_backward_bggrad)(
         lambda_ex, lambda_ey, lambda_ez, lambda_hx, lambda_hy, lambda_hz};
     AdjointFields3D const eta_fields{
         eta_ex, eta_ey, eta_ez, eta_hx, eta_hy, eta_hz};
-    launch_backward_step_dual_3d(
-        use_fused_adjoint, launch_cfg.blocks_cells, launch_cfg.threads_cells,
-        stream_compute, ca, cb, cq, lambda_fields, current_lambda_memory,
-        next_lambda_memory, eta_fields, current_eta_memory, next_eta_memory, az,
-        bz, azh, bzh, ay, by, ayh, byh, ax, bx, axh, bxh, kz, kzh, ky, kyh,
-        kx, kxh);
-    add_eta_source_3d<<<(unsigned)launch_cfg.blocks_cells,
-                        launch_cfg.threads_cells, 0, stream_compute>>>(
-        eta_ex, eta_ey, eta_ez, eta_source_ex, eta_source_ey, eta_source_ez);
 
     if (n_receivers_per_shot_h > 0 && grad_r != nullptr &&
         receivers_i != nullptr) {
@@ -5736,10 +5603,15 @@ extern "C" void FUNC(born_backward_bggrad)(
                                         stream_compute>>>(
           lambda_recv_field,
           grad_r + t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+          receivers_i, device_config);
     }
+    launch_backward_stage_dual_3d<true>(
+        use_fused_adjoint, launch_cfg.blocks_cells, blocks_memory,
+        launch_cfg.threads_cells, stream_compute, device_config, ca, cb, cq,
+        lambda_fields, current_lambda_memory, next_lambda_memory, eta_fields,
+        current_eta_memory, next_eta_memory, az, bz, azh, bzh, ay, by, ayh, byh,
+        ax, bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh);
 
-    if (do_grad) {
       if (storage_bf16) {
         born_bggrad_prepare_direct_3d<__nv_bfloat16>
             <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
@@ -5780,7 +5652,8 @@ extern "C" void FUNC(born_backward_bggrad)(
                 grad_cb_step,
                 grad_dca_step,
                 grad_dcb_step,
-                step_ratio_eff);
+                step_ratio_eff,
+                device_config);
       } else {
         born_bggrad_prepare_direct_3d<TIDE_DTYPE>
             <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
@@ -5821,28 +5694,15 @@ extern "C" void FUNC(born_backward_bggrad)(
                 grad_cb_step,
                 grad_dca_step,
                 grad_dcb_step,
-                step_ratio_eff);
+                step_ratio_eff,
+                device_config);
       }
 
-      born_bggrad_direct_dcb_to_eta_h_3d<<<(unsigned)launch_cfg.blocks_cells,
-                                           launch_cfg.threads_cells, 0,
-                                           stream_compute>>>(
-          dcb,
-          lambda_ex,
-          lambda_ey,
-          lambda_ez,
-          eta_hx,
-          eta_hy,
-          eta_hz,
-          azh,
-          ayh,
-          axh,
-          kzh,
-          kyh,
-          kxh);
-
-
-    }
+      born_bggrad_direct_e_adj_3d<<<(unsigned)launch_cfg.blocks_cells,
+                                    launch_cfg.threads_cells, 0,
+                                    stream_compute>>>(
+          dcb, lambda_ex, lambda_ey, lambda_ez, eta_hx, eta_hy, eta_hz,
+          current_eta_memory, az, ay, ax, kz, ky, kx, device_config);
 
     if (n_sources_per_shot_h > 0 && sources_i != nullptr) {
       if (grad_df != nullptr) {
@@ -5853,7 +5713,8 @@ extern "C" void FUNC(born_backward_bggrad)(
             stream_compute>>>(
             grad_df + t * n_shots_h * n_sources_per_shot_h,
             lambda_src_field,
-            sources_i);
+            sources_i,
+            device_config);
       }
       if (grad_f0 != nullptr) {
         record_adjoint_at_sources_component<<<
@@ -5863,9 +5724,20 @@ extern "C" void FUNC(born_backward_bggrad)(
             stream_compute>>>(
             grad_f0 + t * n_shots_h * n_sources_per_shot_h,
             eta_src_field,
-            sources_i);
+            sources_i,
+            device_config);
       }
     }
+    launch_backward_stage_dual_3d<false>(
+        use_fused_adjoint, launch_cfg.blocks_cells, blocks_memory,
+        launch_cfg.threads_cells, stream_compute, device_config, ca, cb, cq,
+        lambda_fields, current_lambda_memory, next_lambda_memory, eta_fields,
+        current_eta_memory, next_eta_memory, az, bz, azh, bzh, ay, by, ayh, byh,
+        ax, bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh);
+    add_eta_source_3d<<<(unsigned)launch_cfg.blocks_cells,
+                        launch_cfg.threads_cells, 0, stream_compute>>>(
+        eta_ex, eta_ey, eta_ez, eta_source_ex, eta_source_ey, eta_source_ez,
+        device_config);
   }
   copy_adjoint_memory_if_needed_3d(stream_compute, adjoint_state_bytes,
                                    original_lambda_memory,
@@ -5879,19 +5751,23 @@ extern "C" void FUNC(born_backward_bggrad)(
         (shot_numel_h + threads_reduce - 1) / threads_reduce;
     if (reduce_grad_ca) {
       combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_ca, grad_ca_shot);
+                             stream_compute>>>(grad_ca, grad_ca_shot,
+                                               device_config);
     }
     if (reduce_grad_cb) {
       combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_cb, grad_cb_shot);
+                             stream_compute>>>(grad_cb, grad_cb_shot,
+                                               device_config);
     }
     if (reduce_grad_dca) {
       combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_dca, grad_dca_shot);
+                             stream_compute>>>(grad_dca, grad_dca_shot,
+                                               device_config);
     }
     if (reduce_grad_dcb) {
       combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_dcb, grad_dcb_shot);
+                             stream_compute>>>(grad_dcb, grad_dcb_shot,
+                                               device_config);
     }
   }
 
@@ -5996,12 +5872,10 @@ extern "C" void FUNC(born_backward)(
     int64_t const receiver_component,
     int64_t const n_threads,
     int64_t const device,
-    int64_t const execution_backend,
     void *const compute_stream_handle,
     void *const storage_stream_handle) {
   cudaSetDevice((int)device);
   (void)n_threads;
-  (void)execution_backend;
   (void)storage_stream_handle;
   (void)dt_h;
   (void)store_2;
@@ -6031,14 +5905,8 @@ extern "C" void FUNC(born_backward)(
       (storage_mode == STORAGE_DEVICE) &&
       ((storage_full && shot_bytes_uncomp == (int64_t)full_bytes_per_shot) ||
        (storage_bf16 && shot_bytes_uncomp == (int64_t)bf16_bytes_per_shot));
-  bool const reduce_grad_ca =
-      ca_requires_grad && !ca_batched_h && grad_ca != nullptr &&
-      grad_ca_shot != nullptr;
-  bool const reduce_grad_cb =
-      cb_requires_grad && !cb_batched_h && grad_cb != nullptr &&
-      grad_cb_shot != nullptr;
 
-  set_constants(
+  EM3DDeviceConfig const device_config = make_device_config(
       rdz_h,
       rdy_h,
       rdx_h,
@@ -6076,7 +5944,10 @@ extern "C" void FUNC(born_backward)(
 
   ScalarLaunchConfig3D const launch_cfg = make_scalar_launch_config_3d(
       n_shots_h, nz_h, ny_h, nx_h, n_sources_per_shot_h,
-      n_receivers_per_shot_h, n_threads, false);
+      n_receivers_per_shot_h, n_threads);
+  int64_t const blocks_memory = pml_shell_blocks_3d(
+      n_shots_h, nz_h, ny_h, nx_h, pml_z0_h, pml_y0_h, pml_x0_h, pml_z1_h,
+      pml_y1_h, pml_x1_h, launch_cfg.threads_cells);
   size_t const adjoint_state_numel = (size_t)n_shots_h * shot_numel_h;
   size_t const adjoint_state_bytes =
       adjoint_state_numel * sizeof(TIDE_DTYPE);
@@ -6124,20 +5995,6 @@ extern "C" void FUNC(born_backward)(
                        (size_t)shot_numel_h * sizeof(TIDE_DTYPE)),
         __FILE__, __LINE__);
   }
-  if (reduce_grad_ca) {
-    tide::cuda_check_or_abort(
-        cudaMemset(grad_ca_shot, 0,
-                   (size_t)n_shots_h * (size_t)shot_numel_h *
-                       sizeof(TIDE_DTYPE)),
-        __FILE__, __LINE__);
-  }
-  if (reduce_grad_cb) {
-    tide::cuda_check_or_abort(
-        cudaMemset(grad_cb_shot, 0,
-                   (size_t)n_shots_h * (size_t)shot_numel_h *
-                       sizeof(TIDE_DTYPE)),
-        __FILE__, __LINE__);
-  }
 
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
     bool const do_grad = ((t % step_ratio_eff) == 0);
@@ -6150,8 +6007,8 @@ extern "C" void FUNC(born_backward)(
     bool const want_load = grad_ca_step || grad_cb_step;
 
     int64_t const store_idx = t / step_ratio_eff;
-    size_t const device_offset = ring_storage_offset_bytes(
-        store_idx, storage_mode, bytes_per_step_store);
+    size_t const device_offset =
+        storage_offset_bytes(store_idx, bytes_per_step_store);
 
     void const *const ex_store =
         grad_ca_step
@@ -6185,11 +6042,12 @@ extern "C" void FUNC(born_backward)(
             : nullptr;
 
     launch_backward_step_3d(
-        n_shots_h * shot_numel_h <= 32768, launch_cfg.blocks_cells,
-        launch_cfg.threads_cells, stream_compute, ca, cb, cq, lambda_ex,
-        lambda_ey, lambda_ez, lambda_hx, lambda_hy, lambda_hz,
-        current_adjoint_memory, next_adjoint_memory, az, bz, azh, bzh, ay, by,
-        ayh, byh, ax, bx, axh, bxh, kz, kzh, ky, kyh, kx, kxh);
+        n_shots_h * shot_numel_h <= 32768, n_shots_h == 1,
+        launch_cfg.blocks_cells, blocks_memory, launch_cfg.threads_cells,
+        stream_compute, device_config, ca, cb, cq, lambda_ex, lambda_ey,
+        lambda_ez, lambda_hx, lambda_hy, lambda_hz, current_adjoint_memory,
+        next_adjoint_memory, az, bz, azh, bzh, ay, by, ayh, byh, ax, bx, axh,
+        bxh, kz, kzh, ky, kyh, kx, kxh);
 
     if (n_receivers_per_shot_h > 0 && grad_r != nullptr &&
         receivers_i != nullptr) {
@@ -6198,7 +6056,7 @@ extern "C" void FUNC(born_backward)(
                                         stream_compute>>>(
           lambda_recv_field,
           grad_r + t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+          receivers_i, device_config);
     }
 
     if (n_sources_per_shot_h > 0 && grad_f != nullptr && sources_i != nullptr) {
@@ -6207,17 +6065,19 @@ extern "C" void FUNC(born_backward)(
                                             stream_compute>>>(
           grad_f + t * n_shots_h * n_sources_per_shot_h,
           lambda_src_field,
-          sources_i);
+          sources_i,
+          device_config);
     }
 
     if (want_load) {
       if (storage_bf16) {
         coeff_grad_3d<__nv_bfloat16>
-            <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
+            <<<(unsigned)launch_cfg.blocks_gradient, launch_cfg.threads_cells, 0,
                stream_compute>>>(
                 lambda_ex,
                 lambda_ey,
                 lambda_ez,
+                cb,
                 reinterpret_cast<__nv_bfloat16 const *>(ex_store),
                 reinterpret_cast<__nv_bfloat16 const *>(ey_store),
                 reinterpret_cast<__nv_bfloat16 const *>(ez_store),
@@ -6226,51 +6086,29 @@ extern "C" void FUNC(born_backward)(
                 reinterpret_cast<__nv_bfloat16 const *>(curl_z_store),
                 grad_ca,
                 grad_cb,
-                grad_ca_shot,
-                grad_cb_shot,
                 grad_ca_step,
                 grad_cb_step,
-                step_ratio_eff);
+                step_ratio_eff,
+                device_config);
       } else {
         coeff_grad_3d<TIDE_DTYPE>
-            <<<(unsigned)launch_cfg.blocks_cells, launch_cfg.threads_cells, 0,
+            <<<(unsigned)launch_cfg.blocks_gradient, launch_cfg.threads_cells, 0,
                stream_compute>>>(
-                lambda_ex,
-                lambda_ey,
-                lambda_ez,
+                lambda_ex, lambda_ey, lambda_ez, cb,
                 reinterpret_cast<TIDE_DTYPE const *>(ex_store),
                 reinterpret_cast<TIDE_DTYPE const *>(ey_store),
                 reinterpret_cast<TIDE_DTYPE const *>(ez_store),
                 reinterpret_cast<TIDE_DTYPE const *>(curl_x_store),
                 reinterpret_cast<TIDE_DTYPE const *>(curl_y_store),
-                reinterpret_cast<TIDE_DTYPE const *>(curl_z_store),
-                grad_ca,
-                grad_cb,
-                grad_ca_shot,
-                grad_cb_shot,
-                grad_ca_step,
-                grad_cb_step,
-                step_ratio_eff);
+                reinterpret_cast<TIDE_DTYPE const *>(curl_z_store), grad_ca,
+                grad_cb, grad_ca_step, grad_cb_step, step_ratio_eff,
+                device_config);
       }
     }
   }
   copy_adjoint_memory_if_needed_3d(stream_compute, adjoint_state_bytes,
                                    original_adjoint_memory,
                                    current_adjoint_memory);
-
-  if (reduce_grad_ca || reduce_grad_cb) {
-    int const threads_reduce = 256;
-    int64_t const blocks_reduce =
-        (shot_numel_h + threads_reduce - 1) / threads_reduce;
-    if (reduce_grad_ca) {
-      combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_ca, grad_ca_shot);
-    }
-    if (reduce_grad_cb) {
-      combine_grad_shot_3d<<<(unsigned)blocks_reduce, threads_reduce, 0,
-                             stream_compute>>>(grad_cb, grad_cb_shot);
-    }
-  }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
 }
@@ -6286,5 +6124,8 @@ extern "C" void FUNC(born_backward)(
 #undef CB_I
 #undef CQ_I
 #undef gpuErrchk
+#undef EM3D_BIND_DEVICE_CONFIG
+
+#include "maxwell_3d_native_wrapper.inc"
 
 } // namespace FUNC(Inst)

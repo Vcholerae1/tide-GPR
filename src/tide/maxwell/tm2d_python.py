@@ -139,11 +139,8 @@ def maxwell_python(
     backward_callback: Callback | None,
     callback_frequency: int,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
-    storage_chunk_steps: int = 0,
     n_threads: int | None = None,
     dispersion: DebyeDispersion | None = None,
     *,
@@ -152,10 +149,7 @@ def maxwell_python(
     """Performs the forward propagation of the 2D TM Maxwell equations."""
     del backward_callback
     del save_snapshots
-    del storage_path
     del storage_bytes_limit_device
-    del storage_bytes_limit_host
-    del storage_chunk_steps
     del n_threads
     del model_gradient_sampling_interval
 
@@ -188,10 +182,10 @@ def maxwell_python(
         )
 
     storage_mode_str = storage_mode.lower()
-    if storage_mode_str in {"cpu", "disk"}:
+    if storage_mode_str not in {"device", "none", "auto"}:
         raise ValueError(
-            "python_backend does not support storage_mode='cpu' or 'disk'. "
-            "Use the C/CUDA backend or storage_mode='device'/'none'."
+            "storage_mode must be 'device', 'none', or 'auto', "
+            f"but got {storage_mode!r}."
         )
     storage_kind = _normalize_storage_compression(storage_compression)
     if storage_kind != "none":
@@ -390,9 +384,6 @@ def maxwell_python(
         "epsilon": epsilon_padded,
         "sigma": sigma_padded,
         "mu": mu_padded,
-        "ca": ca,
-        "cb": cb,
-        "cq": cq,
     }
     if dispersion is not None:
         callback_models["dispersion"] = dispersion

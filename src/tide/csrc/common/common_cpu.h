@@ -18,13 +18,18 @@
 #define TIDE_OMP_MIN_PARALLEL_SHOTS 1
 #endif
 #define TIDE_OMP_PRAGMA(x) _Pragma(#x)
-#define TIDE_OMP_PARALLEL_FOR_IF(cond) TIDE_OMP_PRAGMA(omp parallel for schedule(static) if(cond))
-#define TIDE_OMP_PARALLEL_FOR_COLLAPSE2_IF(cond) \
-    TIDE_OMP_PRAGMA(omp parallel for collapse(2) schedule(static) if(cond))
-#define TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(cond) \
-    TIDE_OMP_PRAGMA(omp parallel for collapse(3) schedule(static) if(cond))
-#define TIDE_OMP_PARALLEL_FOR_COLLAPSE4_IF(cond) \
-    TIDE_OMP_PRAGMA(omp parallel for collapse(4) schedule(static) if(cond))
+#define TIDE_OMP_PARALLEL_FOR_IF(cond)                                      \
+  TIDE_OMP_PRAGMA(omp parallel for schedule(static)                         \
+                      if((cond) && omp_get_max_threads() > 1))
+#define TIDE_OMP_PARALLEL_FOR_COLLAPSE2_IF(cond)                            \
+  TIDE_OMP_PRAGMA(omp parallel for collapse(2) schedule(static)             \
+                      if((cond) && omp_get_max_threads() > 1))
+#define TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(cond)                            \
+  TIDE_OMP_PRAGMA(omp parallel for collapse(3) schedule(static)             \
+                      if((cond) && omp_get_max_threads() > 1))
+#define TIDE_OMP_PARALLEL_FOR_COLLAPSE4_IF(cond)                            \
+  TIDE_OMP_PRAGMA(omp parallel for collapse(4) schedule(static)             \
+                      if((cond) && omp_get_max_threads() > 1))
 #define TIDE_OMP_PARALLEL_FOR TIDE_OMP_PARALLEL_FOR_IF(1)
 #define TIDE_OMP_PARALLEL_FOR_COLLAPSE2 TIDE_OMP_PARALLEL_FOR_COLLAPSE2_IF(1)
 #define TIDE_OMP_PARALLEL_FOR_COLLAPSE3 TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(1)

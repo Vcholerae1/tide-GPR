@@ -18,7 +18,7 @@ from ..validation import validate_model_gradient_sampling_interval
 from .maxwell3d_born_cuda import born3d_c_cuda
 from .maxwell3d_born_python import born3d_python
 from .module_utils import _same_receiver_locations
-from .validation_internal import _normalize_component_3d
+from .validation_internal import _normalize_component_3d, _validate_location_bounds
 from ..core import derive_gradient_targets
 from .dispatch import compile_execution_policy
 
@@ -37,8 +37,6 @@ def born3d(
     *,
     depsilon: Model3D | None = None,
     dsigma: Model3D | None = None,
-    dca: Model3D | None = None,
-    dcb: Model3D | None = None,
     stencil: int = 2,
     pml_width: int | Sequence[int] = 20,
     max_vel: float | None = None,
@@ -80,25 +78,37 @@ def born3d(
     dm_ey_x_0: Field3DLike | None = None,
     nt: int | None = None,
     model_gradient_sampling_interval: int = 1,
-    parameterization: Literal["epsilon_sigma", "ca_cb"] = "epsilon_sigma",
     linearize_source: bool = True,
     source_component: str = "ey",
     receiver_component: str = "ey",
     freq_taper_frac: float = 0.0,
     time_pad_frac: float = 0.0,
     time_taper: bool = False,
-    python_backend: Literal["eager", "jit", "compile"] | bool = False,
+    python_backend: bool | str = False,
     storage_mode: Literal["device", "none"] = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
     n_threads: int | None = None,
     fallback: Literal["reference", "error"] = "reference",
 ) -> tuple[torch.Tensor, ...]:
-    """3D Maxwell Born propagator with background and scattered wavefields."""
+    """3D Maxwell Born propagator with background and scattered wavefields.
+
+    Material perturbations use the same replicate extension as the background
+    through the PML and finite-difference halo, including physical edge values.
+    """
     if epsilon.ndim != 3:
         raise NotImplementedError("born3d currently supports a single 3D model only.")
+    for location, name in (
+        (source_location, "Source location"),
+        (receiver_location, "Receiver location"),
+        (bg_receiver_location, "Background receiver location"),
+    ):
+        _validate_location_bounds(
+            location,
+            shape=(epsilon.shape[-3], epsilon.shape[-2], epsilon.shape[-1]),
+            name=name,
+            check_lower_bound=True,
+        )
     execution = compile_execution_policy(
         requested_backend=python_backend,
         operation="jvp",
@@ -107,10 +117,8 @@ def born3d(
         sigma=sigma,
         mu=mu,
         storage_mode=storage_mode,
-        storage_path=storage_path,
         storage_compression=storage_compression,
         storage_bytes_limit_device=storage_bytes_limit_device,
-        storage_bytes_limit_host=storage_bytes_limit_host,
         fallback=fallback,
         n_threads=n_threads,
         source_component=source_component,
@@ -120,7 +128,7 @@ def born3d(
             epsilon=epsilon,
             sigma=sigma,
             mu=mu,
-            perturbation_tensors=(depsilon, dsigma, dca, dcb),
+            perturbation_tensors=(depsilon, dsigma),
             source_amplitude=source_amplitude,
             state_tensors=(
                 Ex_0,
@@ -208,8 +216,8 @@ def born3d(
             mu,
             depsilon,
             dsigma,
-            dca,
-            dcb,
+            None,
+            None,
             grid_spacing,
             inner_dt,
             source_amplitude_internal,
@@ -256,7 +264,6 @@ def born3d(
             dm_ex_y_0=dm_ex_y_0,
             dm_ey_x_0=dm_ey_x_0,
             nt=nt_internal,
-            parameterization=parameterization,
             linearize_source=linearize_source,
             source_component=source_component,
             receiver_component=receiver_component,
@@ -271,8 +278,6 @@ def born3d(
             mu,
             depsilon,
             dsigma,
-            dca,
-            dcb,
             grid_spacing,
             inner_dt,
             source_amplitude_internal,
@@ -318,16 +323,13 @@ def born3d(
             dm_ex_y_0,
             dm_ey_x_0,
             nt_internal,
-            parameterization,
             model_gradient_sampling_interval,
             linearize_source,
             source_component,
             receiver_component,
             storage_mode=storage_mode,
-            storage_path=storage_path,
             storage_compression=storage_compression,
             storage_bytes_limit_device=storage_bytes_limit_device,
-            storage_bytes_limit_host=storage_bytes_limit_host,
             n_threads=n_threads,
             return_background_receiver_amplitudes=capture_native_background,
         )
@@ -379,11 +381,8 @@ def born3d(
                 receiver_component=receiver_component,
                 python_backend=False,
                 storage_mode="none",
-                storage_path=storage_path,
                 storage_compression=False,
                 storage_bytes_limit_device=storage_bytes_limit_device,
-                storage_bytes_limit_host=storage_bytes_limit_host,
-                storage_chunk_steps=0,
                 n_threads=n_threads,
             )
 

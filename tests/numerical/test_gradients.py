@@ -433,6 +433,67 @@ class TestGradientBackendConsistency:
         )
 
 
+@pytest.mark.parametrize("dimension", ["tm2d", "em3d"])
+def test_native_physical_gradients_with_duplicate_colocated_sources(
+    dimension: str,
+) -> None:
+    try:
+        from tide import backend_utils
+    except Exception:  # pragma: no cover
+        pytest.skip("backend_utils unavailable")
+    if not backend_utils.is_backend_available():
+        pytest.skip("native backend unavailable")
+
+    dtype = torch.float64
+    nt = 12
+    dt = 2.0e-11
+    wavelet = tide.ricker(300e6, nt, dt, dtype=dtype)
+    source = torch.stack((wavelet, 0.6 * wavelet), dim=0).unsqueeze(0)
+
+    if dimension == "tm2d":
+        shape = (10, 11)
+        cell = [5, 5]
+        solver = tide.maxwell._kernel_api.maxwelltm
+    else:
+        shape = (8, 9, 10)
+        cell = [4, 4, 5]
+        solver = tide.maxwell._kernel_api.maxwell3d
+
+    epsilon_base = torch.full(shape, 4.0, dtype=dtype)
+    sigma_base = torch.full(shape, 3.0e-4, dtype=dtype)
+    mu = torch.ones(shape, dtype=dtype)
+    source_location = torch.tensor([[cell, cell]], dtype=torch.long)
+    receiver_location = torch.tensor([[cell]], dtype=torch.long)
+
+    def gradients(backend: bool | str) -> tuple[torch.Tensor, ...]:
+        epsilon = epsilon_base.clone().requires_grad_(True)
+        sigma = sigma_base.clone().requires_grad_(True)
+        source_amplitude = source.clone().requires_grad_(True)
+        receiver = solver(
+            epsilon,
+            sigma,
+            mu,
+            grid_spacing=0.02,
+            dt=dt,
+            source_amplitude=source_amplitude,
+            source_location=source_location,
+            receiver_location=receiver_location,
+            pml_width=0,
+            stencil=2,
+            python_backend=backend,
+        )[-1]
+        receiver.square().sum().backward()
+        assert epsilon.grad is not None
+        assert sigma.grad is not None
+        assert source_amplitude.grad is not None
+        return epsilon.grad, sigma.grad, source_amplitude.grad
+
+    reference = gradients("eager")
+    native = gradients(False)
+    for actual, expected in zip(native, reference, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-7)
+
+
 def test_eager_vs_native_gradients_cuda_include_pml_foldback():
     try:
         from tide import backend_utils
@@ -976,6 +1037,7 @@ def test_tm2d_cuda_coeff_backward_is_exact_at_high_side_pml():
     rhs = torch.sum(depsilon * grad_epsilon + dsigma * grad_sigma)
 
     assert _relative_error(lhs, rhs) < 1e-12
+
 
 def test_tm2d_cuda_batched_model_coeff_backward_matches_unbatched_loop():
     if not torch.cuda.is_available():

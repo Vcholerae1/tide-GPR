@@ -18,6 +18,7 @@
 
 #include "common_cpu.h"
 #include "storage_utils.h"
+#include "native/native_abi.h"
 
 #define CAT_I(name, accuracy, dtype, device) \
   maxwell_3d_##accuracy##_##dtype##_##name##_##device

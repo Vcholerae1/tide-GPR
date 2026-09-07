@@ -116,21 +116,21 @@ else()
             set(OPENMP_CONFIGURED TRUE)
             message(STATUS "OpenMP enabled (AppleClang + Homebrew libomp).")
         else()
-            find_package(OpenMP QUIET)
-            if(OpenMP_C_FOUND)
-                target_link_libraries(Tide_OpenMP_Interface INTERFACE OpenMP::OpenMP_C)
+            find_package(OpenMP COMPONENTS CXX QUIET)
+            if(OpenMP_CXX_FOUND)
+                target_link_libraries(Tide_OpenMP_Interface INTERFACE OpenMP::OpenMP_CXX)
                 set(OPENMP_CONFIGURED TRUE)
-                message(STATUS "OpenMP enabled.")
+                message(STATUS "OpenMP C++ enabled.")
             else()
                 message(STATUS "OpenMP not found.")
             endif()
         endif()
     else()
-        find_package(OpenMP QUIET)
-        if(OpenMP_C_FOUND)
-            target_link_libraries(Tide_OpenMP_Interface INTERFACE OpenMP::OpenMP_C)
+        find_package(OpenMP COMPONENTS CXX QUIET)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(Tide_OpenMP_Interface INTERFACE OpenMP::OpenMP_CXX)
             set(OPENMP_CONFIGURED TRUE)
-            message(STATUS "OpenMP enabled.")
+            message(STATUS "OpenMP C++ enabled.")
         else()
             message(STATUS "OpenMP not found.")
         endif()
@@ -217,14 +217,14 @@ macro(add_tide_cpu_object_library BASENAME SOURCE_REL_PATH)
 endmacro()
 
 if(CUDAToolkit_FOUND)
-    # Use explicit architectures. Some CMake defaults resolve to 75 even on
-    # Ada GPUs. Prefer "all but sm_4x" (and only those supported by nvcc)
-    # by default unless the user explicitly sets it.
+    # TIDE targets compute capabilities newer than 8.0. Some CMake defaults
+    # resolve to legacy architectures, so probe only the supported range
+    # unless the user explicitly provides an architecture list.
     if(NOT CMAKE_CUDA_ARCHITECTURES
        OR CMAKE_CUDA_ARCHITECTURES STREQUAL ""
        OR CMAKE_CUDA_ARCHITECTURES STREQUAL "52"
        OR CMAKE_CUDA_ARCHITECTURES STREQUAL "75")
-        set(_TIDE_ARCH_CANDIDATES "50;52;53;60;61;62;70;72;75;80;86;87;89;90;100;103;120;121")
+        set(_TIDE_ARCH_CANDIDATES "86;87;89;90;100;103;120;121")
         set(_TIDE_SUPPORTED_ARCHES "")
         set(_TIDE_ARCH_PROBE "${CMAKE_BINARY_DIR}/tide_cuda_arch_probe.cu")
         file(WRITE "${_TIDE_ARCH_PROBE}" "__global__ void tide_arch_probe() {}\n")
@@ -252,6 +252,15 @@ if(CUDAToolkit_FOUND)
         unset(_TIDE_ARCH_PROBE)
         unset(_TIDE_ARCH_OK)
     endif()
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        string(REGEX MATCH "^[0-9]+" _arch_numeric "${_arch}")
+        if(NOT _arch_numeric STREQUAL "" AND _arch_numeric LESS_EQUAL 80)
+            message(FATAL_ERROR
+                "TIDE requires CUDA compute capability greater than 8.0; "
+                "unsupported architecture: ${_arch}")
+        endif()
+    endforeach()
+    unset(_arch_numeric)
     set(TIDE_CUDA_ARCHES "${CMAKE_CUDA_ARCHITECTURES}")
     string(REPLACE ";" "," TIDE_CUDA_ARCHES_STR "${TIDE_CUDA_ARCHES}")
 
@@ -307,6 +316,10 @@ set(CPU_TARGETS)
 # --- Storage utilities ---
 set(STORAGE_UTILS_CPU_SRC ${CMAKE_CURRENT_SOURCE_DIR}/storage/storage_utils.c)
 set(STORAGE_UTILS_CUDA_SRC "")
+set(NATIVE_ABI_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/native/native_abi.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/native/native_execution.cpp
+)
 
 # --- CPU object libraries ---
 add_tide_cpu_object_library(maxwell tm2d/maxwell.cpp)
@@ -338,7 +351,7 @@ endif()
 
 # --- Final Library Build ---
 # Combine all objects into a single shared library
-add_library(tide_C SHARED ${TIDE_OBJECTS} ${STORAGE_UTILS_CUDA_SRC} ${STORAGE_UTILS_CPU_SRC})
+add_library(tide_C SHARED ${TIDE_OBJECTS} ${STORAGE_UTILS_CUDA_SRC} ${STORAGE_UTILS_CPU_SRC} ${NATIVE_ABI_SRC})
 
 if(WIN32)
     set_target_properties(tide_C PROPERTIES OUTPUT_NAME "libtide_C")
@@ -362,6 +375,7 @@ endif()
 if(CUDAToolkit_FOUND)
     target_compile_definitions(tide_C PRIVATE
         TIDE_CUDA_ARCHES_STR="${TIDE_CUDA_ARCHES_STR}"
+        TIDE_WITH_CUDA=1
     )
     if(TIDE_CUDA_PROFILE_BUILD)
         target_compile_options(tide_C PRIVATE

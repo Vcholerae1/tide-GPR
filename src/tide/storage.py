@@ -1,34 +1,19 @@
-"""Storage helpers for wavefield snapshots.
-
-This mirrors Deepwave's snapshot storage abstraction for use in the Maxwell
-propagator. Stage 1 supports snapshot storage on device/CPU/disk.
-"""
+"""Device-resident storage helpers for wavefield snapshots."""
 
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass, field
 from math import prod
-from pathlib import Path
-from typing import Any
-from tempfile import TemporaryDirectory
-
 import torch
 
-# Snapshot storage modes: prefer DEVICE, fall back to CPU or DISK; NONE disables snapshotting
-STORAGE_DEVICE = 0  # Keep snapshots on the accelerator (fastest, uses device memory)
-STORAGE_CPU = 1  # Stage snapshots in host memory (slower, avoids GPU OOM)
-STORAGE_DISK = 2  # Spill snapshots to disk (slowest, preserves host/GPU memory)
-STORAGE_NONE = 3  # Do not store snapshots
+# Snapshot storage modes. NONE disables snapshotting.
+STORAGE_DEVICE = 0
+STORAGE_NONE = 1
 
 # Snapshot payload formats. These are passed to the native TM2D storage path so
 # it can distinguish full-precision and bf16-compressed payloads explicitly.
 STORAGE_FORMAT_FULL = 0
 STORAGE_FORMAT_BF16 = 1
-
-# Number of ring buffers for host-staged snapshot storage. CUDA CPU- and
-# disk-backed storage use the same ring size and must match csrc NUM_BUFFERS.
-_CPU_STORAGE_BUFFERS = 3
 
 
 def _normalize_storage_compression(storage_compression: bool | str | None) -> str:
@@ -84,14 +69,10 @@ def storage_mode_to_int(storage_mode_str: str) -> int:
     mode = storage_mode_str.lower()
     if mode == "device":
         return STORAGE_DEVICE
-    if mode == "cpu":
-        return STORAGE_CPU
-    if mode == "disk":
-        return STORAGE_DISK
     if mode == "none":
         return STORAGE_NONE
     raise ValueError(
-        "storage_mode must be 'device', 'cpu', 'disk', 'none', or 'auto', "
+        "storage_mode must be 'device', 'none', or 'auto', "
         f"but got {storage_mode_str!r}"
     )
 
@@ -134,15 +115,12 @@ def resolve_snapshot_storage(
     shot_shape: tuple[int, ...],
     context: str = "storage_compression",
     enabled: bool = True,
-    cpu_alias_modes: tuple[str, ...] = ("cpu",),
 ) -> SnapshotStorageSpec:
     """Normalize mode, compression, temporal sampling, and snapshot shape."""
 
     mode_name = str(storage_mode).lower()
     if not enabled:
         mode_name = "none"
-    elif device.type == "cpu" and mode_name in cpu_alias_modes:
-        mode_name = "device"
     mode = storage_mode_to_int(mode_name)
     compression, store_dtype, _, storage_format = _resolve_storage_compression(
         storage_compression,
@@ -167,7 +145,7 @@ def resolve_snapshot_storage(
 class SnapshotAllocation:
     device: torch.Tensor
     host: torch.Tensor
-    filenames_ptr: Any = 0
+    filenames_ptr: int = 0
 
 
 @dataclass(slots=True)
@@ -176,122 +154,34 @@ class SnapshotAllocator:
 
     spec: SnapshotStorageSpec
     device: torch.device
-    storage_path: str = "."
-    host_flatten_spatial: bool = False
     tensors: list[torch.Tensor] = field(default_factory=list)
-    storage_objects: list[TemporaryDirectory[str]] = field(default_factory=list)
-    filename_arrays: list[Any] = field(default_factory=list)
-    filename_buffers: list[Any] = field(default_factory=list)
 
     def empty(self) -> torch.Tensor:
         return torch.empty(0, device=self.device, dtype=self.spec.dtype)
 
-    def direct(self, enabled: bool, *, final_only: bool = False) -> torch.Tensor:
+    def direct(self, enabled: bool) -> torch.Tensor:
         """Allocate device-resident history not managed by staged storage."""
 
         if not enabled:
             return self.empty()
-        shape = self.spec.shot_shape if final_only else self.spec.history_shape
+        shape = self.spec.history_shape
         tensor = torch.empty(shape, device=self.device, dtype=self.spec.dtype)
         self.tensors.append(tensor)
         return tensor
 
-    def group(
-        self,
-        count: int,
-        enabled: bool,
-        *,
-        final_only: bool = False,
-    ) -> tuple[torch.Tensor, ...]:
-        return tuple(self.direct(enabled, final_only=final_only) for _ in range(count))
+    def group(self, count: int, enabled: bool) -> tuple[torch.Tensor, ...]:
+        return tuple(self.direct(enabled) for _ in range(count))
 
     def allocate(self, enabled: bool) -> SnapshotAllocation:
         empty = self.empty()
-        filenames_array = (ctypes.c_char_p * 0)()
-        self.filename_arrays.append(filenames_array)
         if not enabled or self.spec.mode == STORAGE_NONE:
             self.tensors.extend((empty, empty))
             return SnapshotAllocation(empty, empty)
 
-        device_store = empty
-        host_store = empty
-        if self.spec.mode == STORAGE_DEVICE:
-            device_store = torch.empty(
-                self.spec.history_shape,
-                device=self.device,
-                dtype=self.spec.dtype,
-            )
-        elif self.spec.mode == STORAGE_CPU:
-            device_store = torch.empty(
-                _CPU_STORAGE_BUFFERS,
-                *self.spec.shot_shape,
-                device=self.device,
-                dtype=self.spec.dtype,
-            )
-            host_shape = self._host_history_shape()
-            host_store = torch.empty(
-                host_shape,
-                device="cpu",
-                pin_memory=True,
-                dtype=self.spec.dtype,
-            )
-        elif self.spec.mode == STORAGE_DISK:
-            is_cuda = self.device.type == "cuda"
-            Path(self.storage_path).mkdir(parents=True, exist_ok=True)
-            storage = TemporaryDirectory(
-                prefix="tide_tmp_",
-                dir=self.storage_path,
-                ignore_cleanup_errors=True,
-            )
-            self.storage_objects.append(storage)
-            filenames = [
-                str(Path(storage.name) / f"shot_{index}.bin")
-                for index in range(1 if is_cuda else self.spec.shot_shape[0])
-            ]
-            buffers = [
-                ctypes.create_string_buffer(name.encode("utf-8")) for name in filenames
-            ]
-            self.filename_buffers.extend(buffers)
-            filenames_array = (ctypes.c_char_p * len(buffers))()
-            for index, buffer in enumerate(buffers):
-                filenames_array[index] = ctypes.cast(buffer, ctypes.c_char_p)
-            self.filename_arrays[-1] = filenames_array
-            if is_cuda:
-                ring_shape = (_CPU_STORAGE_BUFFERS, *self.spec.shot_shape)
-                device_store = torch.empty(
-                    ring_shape, device=self.device, dtype=self.spec.dtype
-                )
-                host_store = torch.empty(
-                    self._host_ring_shape(),
-                    device="cpu",
-                    pin_memory=True,
-                    dtype=self.spec.dtype,
-                )
-            else:
-                device_store = torch.empty(
-                    self.spec.shot_shape,
-                    device=self.device,
-                    dtype=self.spec.dtype,
-                )
-
-        self.tensors.extend((device_store, host_store))
-        filenames_ptr = (
-            ctypes.cast(filenames_array, ctypes.c_void_p)
-            if self.spec.mode == STORAGE_DISK
-            else 0
+        device_store = torch.empty(
+            self.spec.history_shape,
+            device=self.device,
+            dtype=self.spec.dtype,
         )
-        return SnapshotAllocation(device_store, host_store, filenames_ptr)
-
-    def _host_history_shape(self) -> tuple[int, ...]:
-        if not self.host_flatten_spatial or len(self.spec.shot_shape) < 2:
-            return self.spec.history_shape
-        n_shots = self.spec.shot_shape[0]
-        spatial_numel = self.spec.shot_numel // n_shots
-        return (self.spec.num_steps, n_shots, spatial_numel)
-
-    def _host_ring_shape(self) -> tuple[int, ...]:
-        if not self.host_flatten_spatial or len(self.spec.shot_shape) < 2:
-            return (_CPU_STORAGE_BUFFERS, *self.spec.shot_shape)
-        n_shots = self.spec.shot_shape[0]
-        spatial_numel = self.spec.shot_numel // n_shots
-        return (_CPU_STORAGE_BUFFERS, n_shots, spatial_numel)
+        self.tensors.extend((device_store, empty))
+        return SnapshotAllocation(device_store, empty)

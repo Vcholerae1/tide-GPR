@@ -18,6 +18,8 @@ using tide_field_t = TIDE_DTYPE;
 using tide_scalar_t = tide_field_t;
 constexpr bool kFieldIsHalf = false;
 constexpr int kFdPad = ::tide::StencilTraits<TIDE_STENCIL>::FD_PAD;
+constexpr TIDE_DTYPE kEp0 = (TIDE_DTYPE)8.8541878128e-12;
+constexpr TIDE_DTYPE kMu0 = (TIDE_DTYPE)1.2566370614359173e-6;
 #ifndef TIDE_TM_BLOCK_X
 #define TIDE_TM_BLOCK_X 32
 #endif
@@ -26,17 +28,6 @@ constexpr int kFdPad = ::tide::StencilTraits<TIDE_STENCIL>::FD_PAD;
 #endif
 
 namespace {
-struct ScopedEventArray {
-  cudaEvent_t events[NUM_BUFFERS]{};
-
-  ~ScopedEventArray() {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      if (events[i] != nullptr) {
-        cudaEventDestroy(events[i]);
-      }
-    }
-  }
-};
 
 static inline cudaStream_t resolve_cuda_stream(void *const stream_handle) {
   return stream_handle != nullptr ? reinterpret_cast<cudaStream_t>(stream_handle)
@@ -170,78 +161,50 @@ __device__ __forceinline__ bool decode_boundary_point(
   return false;
 }
 
-struct DeviceConstantCache2D {
-  bool initialized = false;
-  tide_scalar_t rdy_h = 0;
-  tide_scalar_t rdx_h = 0;
-  int64_t n_shots_h = -1;
-  int64_t ny_h = -1;
-  int64_t nx_h = -1;
-  int64_t shot_numel_h = -1;
-  int64_t n_sources_per_shot_h = -1;
-  int64_t n_receivers_per_shot_h = -1;
-  int64_t pml_y0_h = -1;
-  int64_t pml_y1_h = -1;
-  int64_t pml_x0_h = -1;
-  int64_t pml_x1_h = -1;
-  bool ca_batched_h = false;
-  bool cb_batched_h = false;
-  bool cq_batched_h = false;
-  int64_t device = -1;
-};
-
-static inline void sync_device_constants_if_needed(
-    DeviceConstantCache2D &cache, tide_scalar_t const rdy_h,
-    tide_scalar_t const rdx_h, int64_t const n_shots_h, int64_t const ny_h,
-    int64_t const nx_h, int64_t const shot_numel_h,
-    int64_t const n_sources_per_shot_h, int64_t const n_receivers_per_shot_h,
-    int64_t const pml_y0_h, int64_t const pml_x0_h, int64_t const pml_y1_h,
-    int64_t const pml_x1_h, bool const ca_batched_h, bool const cb_batched_h,
-    bool const cq_batched_h, int64_t const device) {
-  // These symbols are shared by every pass and precision variant in this
-  // stencil instantiation, while each host entry point previously owned an
-  // independent cache. Alternating native and reduced-I/O calls could therefore
-  // leave a stale symbol value behind. The copy cost is paid once per solver
-  // call and is negligible relative to time stepping, so always synchronize.
-
-  double const rdy_const = static_cast<double>(rdy_h);
-  double const rdx_const = static_cast<double>(rdx_h);
-  cudaMemcpyToSymbol(rdy, &rdy_const, sizeof(double));
-  cudaMemcpyToSymbol(rdx, &rdx_const, sizeof(double));
-  cudaMemcpyToSymbol(n_shots, &n_shots_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(ny, &ny_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(nx, &nx_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(shot_numel, &shot_numel_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(n_sources_per_shot, &n_sources_per_shot_h,
-                     sizeof(int64_t));
-  cudaMemcpyToSymbol(n_receivers_per_shot, &n_receivers_per_shot_h,
-                     sizeof(int64_t));
-  cudaMemcpyToSymbol(pml_y0, &pml_y0_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(pml_y1, &pml_y1_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(pml_x0, &pml_x0_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(pml_x1, &pml_x1_h, sizeof(int64_t));
-  cudaMemcpyToSymbol(ca_batched, &ca_batched_h, sizeof(bool));
-  cudaMemcpyToSymbol(cb_batched, &cb_batched_h, sizeof(bool));
-  cudaMemcpyToSymbol(cq_batched, &cq_batched_h, sizeof(bool));
-
-  cache.initialized = true;
-  cache.rdy_h = rdy_h;
-  cache.rdx_h = rdx_h;
-  cache.n_shots_h = n_shots_h;
-  cache.ny_h = ny_h;
-  cache.nx_h = nx_h;
-  cache.shot_numel_h = shot_numel_h;
-  cache.n_sources_per_shot_h = n_sources_per_shot_h;
-  cache.n_receivers_per_shot_h = n_receivers_per_shot_h;
-  cache.pml_y0_h = pml_y0_h;
-  cache.pml_y1_h = pml_y1_h;
-  cache.pml_x0_h = pml_x0_h;
-  cache.pml_x1_h = pml_x1_h;
-  cache.ca_batched_h = ca_batched_h;
-  cache.cb_batched_h = cb_batched_h;
-  cache.cq_batched_h = cq_batched_h;
-  cache.device = device;
+static inline TMDeviceConfig make_tm_device_config(
+    tide_scalar_t const rdy_h, tide_scalar_t const rdx_h,
+    int64_t const n_shots_h, int64_t const ny_h, int64_t const nx_h,
+    int64_t const shot_numel_h, int64_t const n_sources_per_shot_h,
+    int64_t const n_receivers_per_shot_h, int64_t const pml_y0_h,
+    int64_t const pml_x0_h, int64_t const pml_y1_h,
+    int64_t const pml_x1_h, bool const ca_batched_h,
+    bool const cb_batched_h, bool const cq_batched_h) {
+  TMDeviceConfig config{};
+  config.rdy = static_cast<double>(rdy_h);
+  config.rdx = static_cast<double>(rdx_h);
+  config.n_shots = n_shots_h;
+  config.ny = ny_h;
+  config.nx = nx_h;
+  config.shot_numel = shot_numel_h;
+  config.n_sources_per_shot = n_sources_per_shot_h;
+  config.n_receivers_per_shot = n_receivers_per_shot_h;
+  config.pml_y0 = pml_y0_h;
+  config.pml_y1 = pml_y1_h;
+  config.pml_x0 = pml_x0_h;
+  config.pml_x1 = pml_x1_h;
+  config.ca_batched = ca_batched_h;
+  config.cb_batched = cb_batched_h;
+  config.cq_batched = cq_batched_h;
+  return config;
 }
+#define TM_BIND_DEVICE_SHAPE()                                                \
+  int64_t const n_shots = config.n_shots;                                    \
+  int64_t const ny = config.ny;                                              \
+  int64_t const nx = config.nx;                                              \
+  int64_t const shot_numel = config.shot_numel
+
+#define TM_BIND_DEVICE_GRID()                                                 \
+  TM_BIND_DEVICE_SHAPE();                                                     \
+  double const rdy = config.rdy;                                              \
+  double const rdx = config.rdx;                                              \
+  int64_t const pml_y0 = config.pml_y0;                                      \
+  int64_t const pml_y1 = config.pml_y1;                                      \
+  int64_t const pml_x0 = config.pml_x0;                                      \
+  int64_t const pml_x1 = config.pml_x1;                                      \
+  bool const ca_batched = config.ca_batched;                                 \
+  bool const cb_batched = config.cb_batched;                                 \
+  bool const cq_batched = config.cq_batched
+
 
 struct TMForwardLaunchConfig {
   dim3 dimBlock;
@@ -283,35 +246,9 @@ static inline TMForwardLaunchConfig make_tm_forward_launch_config(
   return cfg;
 }
 
-static inline size_t ring_storage_offset_bytes(
-    int64_t const step_idx, int64_t const storage_mode_h,
-    size_t const bytes_per_step_store) {
-  if (storage_mode_h == STORAGE_DEVICE) {
-    return (size_t)step_idx * bytes_per_step_store;
-  }
-  if (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) {
-    return (size_t)(step_idx % NUM_BUFFERS) * bytes_per_step_store;
-  }
-  return 0;
-}
-
-static inline size_t cpu_linear_storage_offset_bytes(
-    int64_t const step_idx, int64_t const storage_mode_h,
-    size_t const bytes_per_step_store) {
-  if (storage_mode_h == STORAGE_CPU) {
-    return (size_t)step_idx * bytes_per_step_store;
-  }
-  return 0;
-}
-
-static inline size_t host_storage_offset_bytes(
-    int64_t const step_idx, int64_t const storage_mode_h,
-    size_t const bytes_per_step_store) {
-  if (storage_mode_h == STORAGE_DISK) {
-    return (size_t)(step_idx % NUM_BUFFERS) * bytes_per_step_store;
-  }
-  return cpu_linear_storage_offset_bytes(step_idx, storage_mode_h,
-                                         bytes_per_step_store);
+static inline size_t storage_offset_bytes(
+    int64_t const step_idx, size_t const bytes_per_step_store) {
+  return (size_t)step_idx * bytes_per_step_store;
 }
 
 
@@ -331,7 +268,8 @@ __global__ __launch_bounds__(256) void forward_kernel_h(
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -364,7 +302,8 @@ __global__ __launch_bounds__(256) void forward_kernel_e(
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -399,7 +338,8 @@ __global__ __launch_bounds__(256) void forward_kernel_e_debye(
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -436,7 +376,9 @@ __global__ __launch_bounds__(256) void update_polarization_debye(
     TIDE_DTYPE const *__restrict const ey,
     TIDE_DTYPE const *__restrict const debye_a,
     TIDE_DTYPE const *__restrict const debye_b,
-    TIDE_DTYPE *__restrict const polarization, int64_t const n_poles_h) {
+    TIDE_DTYPE *__restrict const polarization, int64_t const n_poles_h,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -476,7 +418,8 @@ __global__ __launch_bounds__(256) void forward_kernel_e_with_storage(
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
     TIDE_DTYPE const *__restrict const kxh, bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const cb_requires_grad, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -489,7 +432,7 @@ __global__ __launch_bounds__(256) void forward_kernel_e_with_storage(
       pml_x1,  ca_batched, cb_batched, false};
   ::tide::forward_kernel_e_with_storage_core<TIDE_DTYPE, TIDE_DTYPE, TIDE_STENCIL>(
       params, ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ey_store, curl_h_store,
-      ca_requires_grad, cb_requires_grad, y, x, shot_idx);
+      ca_requires_grad, cb_requires_grad, true, y, x, shot_idx);
 }
 
 // Forward kernel with snapshot storage (bf16 store).
@@ -513,7 +456,8 @@ __global__ __launch_bounds__(256) void forward_kernel_e_with_storage_bf16(
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
     TIDE_DTYPE const *__restrict const kxh, bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const cb_requires_grad, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -527,7 +471,7 @@ __global__ __launch_bounds__(256) void forward_kernel_e_with_storage_bf16(
   ::tide::forward_kernel_e_with_storage_core<TIDE_DTYPE, __nv_bfloat16,
                                            TIDE_STENCIL>(
       params, ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ey_store, curl_h_store,
-      ca_requires_grad, cb_requires_grad, y, x, shot_idx);
+      ca_requires_grad, cb_requires_grad, true, y, x, shot_idx);
 }
 
 __global__ __launch_bounds__(256) void born_forward_kernel_e_with_storage(
@@ -557,7 +501,8 @@ __global__ __launch_bounds__(256) void born_forward_kernel_e_with_storage(
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
     TIDE_DTYPE const *__restrict const kxh, bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const cb_requires_grad, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -603,7 +548,8 @@ __global__ __launch_bounds__(256) void born_forward_kernel_e_with_storage_bf16(
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
     TIDE_DTYPE const *__restrict const kxh, bool const ca_requires_grad,
-    bool const cb_requires_grad) {
+    bool const cb_requires_grad, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -648,7 +594,8 @@ void born_tangent_kernel_e_from_snapshots(
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
     TIDE_DTYPE const *__restrict const kxh,
-    int64_t const background_n_shots) {
+    int64_t const background_n_shots, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -671,8 +618,6 @@ void born_tangent_kernel_e_from_snapshots(
 
 template <typename StoreT>
 __global__ __launch_bounds__(256) void born_background_prepare_direct_kernel(
-    TIDE_DTYPE const *__restrict const cb,
-    TIDE_DTYPE const *__restrict const cq,
     TIDE_DTYPE const *__restrict const dca,
     TIDE_DTYPE const *__restrict const dcb,
     TIDE_DTYPE const *__restrict const lambda_sc_ey,
@@ -682,6 +627,8 @@ __global__ __launch_bounds__(256) void born_background_prepare_direct_kernel(
     TIDE_DTYPE *__restrict const grad_cb_shot,
     TIDE_DTYPE *__restrict const eta_source_old,
     TIDE_DTYPE *__restrict const work_x, TIDE_DTYPE *__restrict const work_z,
+    TIDE_DTYPE *__restrict const m_eta_hz_x,
+    TIDE_DTYPE *__restrict const m_eta_hx_z,
     TIDE_DTYPE const *__restrict const ay,
     TIDE_DTYPE const *__restrict const ayh,
     TIDE_DTYPE const *__restrict const ax,
@@ -693,7 +640,9 @@ __global__ __launch_bounds__(256) void born_background_prepare_direct_kernel(
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
-    TIDE_DTYPE const *__restrict const kxh, int64_t const step_ratio_val) {
+    TIDE_DTYPE const *__restrict const kxh, int64_t const step_ratio_val,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -705,9 +654,9 @@ __global__ __launch_bounds__(256) void born_background_prepare_direct_kernel(
       n_shots, ny,          nx,         shot_numel, pml_y0,  pml_y1,
       pml_x0,  pml_x1,      ca_batched, cb_batched, cq_batched};
   ::tide::born_background_prepare_direct_core<TIDE_DTYPE, StoreT, TIDE_STENCIL>(
-      params, cb, cq, dca, dcb, lambda_sc_ey, dey_store, dcurl_h_store,
+      params, dca, dcb, lambda_sc_ey, dey_store, dcurl_h_store,
       grad_ca_shot, grad_cb_shot, eta_source_old, work_x, work_z,
-      step_ratio_val, y, x, shot_idx);
+      m_eta_hz_x, m_eta_hx_z, step_ratio_val, y, x, shot_idx);
 }
 
 __global__ __launch_bounds__(256) void born_backward_apply_e_to_h_kernel(
@@ -726,7 +675,8 @@ __global__ __launch_bounds__(256) void born_backward_apply_e_to_h_kernel(
     TIDE_DTYPE const *__restrict const ky,
     TIDE_DTYPE const *__restrict const kyh,
     TIDE_DTYPE const *__restrict const kx,
-    TIDE_DTYPE const *__restrict const kxh) {
+    TIDE_DTYPE const *__restrict const kxh, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
   int64_t shot_idx =
@@ -743,7 +693,9 @@ __global__ __launch_bounds__(256) void born_backward_apply_e_to_h_kernel(
 
 // Combine per-shot gradients into final gradient (sum across shots)
 __global__ void combine_grad(TIDE_DTYPE *__restrict const grad,
-                             TIDE_DTYPE const *__restrict const grad_shot) {
+                             TIDE_DTYPE const *__restrict const grad_shot,
+                             TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x + kFdPad;
   int64_t y =
@@ -765,7 +717,9 @@ __global__ void combine_grad(TIDE_DTYPE *__restrict const grad,
 }
 
 __global__ void add_inplace(TIDE_DTYPE *__restrict const dest,
-                            TIDE_DTYPE const *__restrict const src) {
+                            TIDE_DTYPE const *__restrict const src,
+                            TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y =
@@ -779,7 +733,9 @@ __global__ void add_inplace(TIDE_DTYPE *__restrict const dest,
 }
 
 __global__ void add_inplace_and_zero(TIDE_DTYPE *__restrict const dest,
-                                     TIDE_DTYPE *__restrict const src) {
+                                     TIDE_DTYPE *__restrict const src,
+                                     TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y =
@@ -796,7 +752,8 @@ __global__ void add_inplace_and_zero(TIDE_DTYPE *__restrict const dest,
 template <typename StoreT>
 __global__ __launch_bounds__(256) void store_adjoint_snapshot_kernel(
     TIDE_DTYPE const *__restrict const source,
-    StoreT *__restrict const destination) {
+    StoreT *__restrict const destination, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -814,7 +771,8 @@ template <typename StoreT>
 __global__ __launch_bounds__(256) void load_adjoint_snapshot_kernel(
     StoreT const *__restrict const source,
     TIDE_DTYPE *__restrict const destination,
-    int64_t const source_n_shots) {
+    int64_t const source_n_shots, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -838,7 +796,8 @@ __global__ void coeff_grad_kernel(
     StoreT const *__restrict const curl_h_store,
     TIDE_DTYPE *__restrict const grad_ca_shot,
     TIDE_DTYPE *__restrict const grad_cb_shot, int64_t const step_ratio_val,
-    int64_t const store_n_shots) {
+    int64_t const store_n_shots, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t x =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t y =
@@ -873,6 +832,7 @@ __global__ void coeff_grad_kernel(
 template <typename StoreT>
 static inline void launch_coeff_grad_kernel(
     TMForwardLaunchConfig const &launch_cfg, cudaStream_t const stream,
+    TMDeviceConfig const config,
     TIDE_DTYPE const *__restrict const lambda_ey,
     StoreT const *__restrict const ey_store,
     StoreT const *__restrict const curl_h_store,
@@ -885,37 +845,115 @@ static inline void launch_coeff_grad_kernel(
       coeff_grad_kernel<StoreT, true, true, true>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, ey_store, curl_h_store, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     } else {
       coeff_grad_kernel<StoreT, true, true, false>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, ey_store, curl_h_store, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     }
   } else if (ca_requires_grad) {
     if (map_store_shots) {
       coeff_grad_kernel<StoreT, true, false, true>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, ey_store, nullptr, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     } else {
       coeff_grad_kernel<StoreT, true, false, false>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, ey_store, nullptr, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     }
   } else if (cb_requires_grad) {
     if (map_store_shots) {
       coeff_grad_kernel<StoreT, false, true, true>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, nullptr, curl_h_store, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     } else {
       coeff_grad_kernel<StoreT, false, true, false>
           <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
               lambda_ey, nullptr, curl_h_store, grad_ca_shot, grad_cb_shot,
-              step_ratio_val, store_n_shots);
+              step_ratio_val, store_n_shots, config);
     }
+  }
+}
+
+template <typename StoreT, bool MapStoreShots>
+__global__ void physical_grad_kernel(
+    TIDE_DTYPE const *__restrict const lambda_ey,
+    StoreT const *__restrict const delta_ey_store,
+    StoreT const *__restrict const mean_ey_store,
+    TIDE_DTYPE const *__restrict const cb,
+    TIDE_DTYPE *__restrict const grad_epsilon_shot,
+    TIDE_DTYPE *__restrict const grad_sigma_shot,
+    bool const epsilon_requires_grad, bool const sigma_requires_grad,
+    bool const cb_batched, TIDE_DTYPE const dt, int64_t const step_ratio_val,
+    int64_t const store_n_shots, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
+  (void)cb;
+  (void)cb_batched;
+  int64_t const x =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  int64_t const y =
+      (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
+  int64_t const shot_idx =
+      (int64_t)blockIdx.z * (int64_t)blockDim.z + (int64_t)threadIdx.z;
+  if (shot_idx >= n_shots || y < kFdPad || x < kFdPad ||
+      y >= ny - kFdPad + 1 || x >= nx - kFdPad + 1) {
+    return;
+  }
+  int64_t const j = y * nx + x;
+  int64_t const i = shot_idx * shot_numel + j;
+  int64_t store_i = i;
+  if constexpr (MapStoreShots) {
+    store_i = (shot_idx % store_n_shots) * shot_numel + j;
+  }
+  TIDE_DTYPE const lambda_value = lambda_ey[i];
+  TIDE_DTYPE const step_scale = step_ratio_to_field(step_ratio_val);
+  if (epsilon_requires_grad) {
+    TIDE_DTYPE const weighted_delta_ey =
+        tide::decode_snapshot<StoreT, TIDE_DTYPE>(
+            delta_ey_store[store_i]);
+    grad_epsilon_shot[i] -=
+        lambda_value * kEp0 / dt * weighted_delta_ey * step_scale;
+  }
+  if (sigma_requires_grad) {
+    TIDE_DTYPE const weighted_mean_ey =
+        tide::decode_snapshot<StoreT, TIDE_DTYPE>(
+            mean_ey_store[store_i]);
+    grad_sigma_shot[i] -=
+        lambda_value * weighted_mean_ey * step_scale;
+  }
+}
+
+template <typename StoreT>
+static inline void launch_physical_grad_kernel(
+    TMForwardLaunchConfig const &launch_cfg, cudaStream_t const stream,
+    TMDeviceConfig const config,
+    TIDE_DTYPE const *__restrict const lambda_ey,
+    StoreT const *__restrict const delta_ey_store,
+    StoreT const *__restrict const mean_ey_store,
+    TIDE_DTYPE const *__restrict const cb,
+    TIDE_DTYPE *__restrict const grad_epsilon_shot,
+    TIDE_DTYPE *__restrict const grad_sigma_shot,
+    bool const epsilon_requires_grad, bool const sigma_requires_grad,
+    bool const cb_batched, TIDE_DTYPE const dt, int64_t const step_ratio_val,
+    int64_t const store_n_shots, bool const map_store_shots = false) {
+  if (map_store_shots) {
+    physical_grad_kernel<StoreT, true>
+        <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
+            lambda_ey, delta_ey_store, mean_ey_store, cb,
+            grad_epsilon_shot, grad_sigma_shot, epsilon_requires_grad,
+            sigma_requires_grad, cb_batched, dt, step_ratio_val, store_n_shots,
+            config);
+  } else {
+    physical_grad_kernel<StoreT, false>
+        <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream>>>(
+            lambda_ey, delta_ey_store, mean_ey_store, cb,
+            grad_epsilon_shot, grad_sigma_shot, epsilon_requires_grad,
+            sigma_requires_grad, cb_batched, dt, step_ratio_val, store_n_shots,
+            config);
   }
 }
 
@@ -953,7 +991,7 @@ static inline void launch_coeff_grad_kernel(
 // grid-wide race that an in-place fusion would create.
 struct FusedRawXAcc {
   TIDE_DTYPE const *cb, *lambda_ey, *m_hz_x, *ax, *bx, *kx;
-  int nx, pml_x0, pml_x1;
+  int ny, nx, pml_x0, pml_x1;
   bool cb_batched;
   __device__ __forceinline__ TIDE_DTYPE operator()(int64_t base, int y,
                                                    int x) const {
@@ -974,7 +1012,7 @@ struct FusedRawXAcc {
 
 struct FusedRawYAcc {
   TIDE_DTYPE const *cb, *lambda_ey, *m_hx_z, *ay, *by, *ky;
-  int ny, pml_y0, pml_y1;
+  int ny, nx, pml_y0, pml_y1;
   bool cb_batched;
   __device__ __forceinline__ TIDE_DTYPE operator()(int64_t base, int y,
                                                    int x) const {
@@ -1003,7 +1041,8 @@ __device__ __forceinline__ void apply_backward_e_adj_cell(
     TIDE_DTYPE const *const by, TIDE_DTYPE const *const ax,
     TIDE_DTYPE const *const bx, TIDE_DTYPE const *const ky,
     TIDE_DTYPE const *const kx, int64_t const shot_idx, int64_t const y,
-    int64_t const x) {
+    int64_t const x, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t const j = y * nx + x;
   int64_t const i = shot_idx * shot_numel + j;
   TIDE_DTYPE const q = (cb_batched ? cb[i] : cb[j]) * lambda_ey[i];
@@ -1013,10 +1052,10 @@ __device__ __forceinline__ void apply_backward_e_adj_cell(
       pml_x ? bx[x] * m_lambda_hz_x[i] + q : static_cast<TIDE_DTYPE>(0);
   m_lambda_hx_z_next[i] =
       pml_y ? by[y] * m_lambda_hx_z[i] - q : static_cast<TIDE_DTYPE>(0);
-  FusedRawXAcc raw_x{cb, lambda_ey, m_lambda_hz_x, ax, bx, kx, (int)nx,
-                    (int)pml_x0, (int)pml_x1, cb_batched};
-  FusedRawYAcc raw_y{cb, lambda_ey, m_lambda_hx_z, ay, by, ky, (int)ny,
-                    (int)pml_y0, (int)pml_y1, cb_batched};
+  FusedRawXAcc raw_x{cb, lambda_ey, m_lambda_hz_x, ax, bx, kx,
+                    (int)ny, (int)nx, (int)pml_x0, (int)pml_x1, cb_batched};
+  FusedRawYAcc raw_y{cb, lambda_ey, m_lambda_hx_z, ay, by, ky,
+                    (int)ny, (int)nx, (int)pml_y0, (int)pml_y1, cb_batched};
   ::tide::ConstAccessor ones;
   lambda_hz[i] += ::tide::DiffAdjoint<TIDE_STENCIL>::diff_x1_adj(
       raw_x, ones, shot_idx * shot_numel, (int)y, (int)x, (int)nx,
@@ -1032,7 +1071,9 @@ __global__ __launch_bounds__(256) void backward_kernel_e_adj_fused(
     TIDE_DTYPE const *m_lambda_hx_z, TIDE_DTYPE const *m_lambda_hz_x,
     TIDE_DTYPE *m_lambda_hx_z_next, TIDE_DTYPE *m_lambda_hz_x_next,
     TIDE_DTYPE const *ay, TIDE_DTYPE const *by, TIDE_DTYPE const *ax,
-    TIDE_DTYPE const *bx, TIDE_DTYPE const *ky, TIDE_DTYPE const *kx) {
+    TIDE_DTYPE const *bx, TIDE_DTYPE const *ky, TIDE_DTYPE const *kx,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -1046,7 +1087,7 @@ __global__ __launch_bounds__(256) void backward_kernel_e_adj_fused(
   apply_backward_e_adj_cell(
       cb, lambda_ey, lambda_hx, lambda_hz, m_lambda_hx_z, m_lambda_hz_x,
       m_lambda_hx_z_next, m_lambda_hz_x_next, ay, by, ax, bx, ky, kx,
-      shot_idx, y, x);
+      shot_idx, y, x, config);
 }
 
 __global__ __launch_bounds__(256) void backward_kernel_e_adj_fused_dual(
@@ -1058,7 +1099,9 @@ __global__ __launch_bounds__(256) void backward_kernel_e_adj_fused_dual(
     TIDE_DTYPE const *m_eta_hx_z, TIDE_DTYPE const *m_eta_hz_x,
     TIDE_DTYPE *m_eta_hx_z_next, TIDE_DTYPE *m_eta_hz_x_next,
     TIDE_DTYPE const *ay, TIDE_DTYPE const *by, TIDE_DTYPE const *ax,
-    TIDE_DTYPE const *bx, TIDE_DTYPE const *ky, TIDE_DTYPE const *kx) {
+    TIDE_DTYPE const *bx, TIDE_DTYPE const *ky, TIDE_DTYPE const *kx,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -1072,16 +1115,16 @@ __global__ __launch_bounds__(256) void backward_kernel_e_adj_fused_dual(
   apply_backward_e_adj_cell(
       cb, lambda_ey, lambda_hx, lambda_hz, m_lambda_hx_z, m_lambda_hz_x,
       m_lambda_hx_z_next, m_lambda_hz_x_next, ay, by, ax, bx, ky, kx,
-      shot_idx, y, x);
+      shot_idx, y, x, config);
   apply_backward_e_adj_cell(
       cb, eta_ey, eta_hx, eta_hz, m_eta_hx_z, m_eta_hz_x,
       m_eta_hx_z_next, m_eta_hz_x_next, ay, by, ax, bx, ky, kx, shot_idx, y,
-      x);
+      x, config);
 }
 
 struct FusedRawEyZAcc {
   TIDE_DTYPE const *cq, *lambda_hx, *m_ey_z, *ayh, *byh, *kyh;
-  int ny, pml_y0, pml_y1h;
+  int ny, nx, pml_y0, pml_y1h;
   bool cq_batched;
   __device__ __forceinline__ TIDE_DTYPE operator()(int64_t base, int y,
                                                    int x) const {
@@ -1102,7 +1145,7 @@ struct FusedRawEyZAcc {
 
 struct FusedRawEyXAcc {
   TIDE_DTYPE const *cq, *lambda_hz, *m_ey_x, *axh, *bxh, *kxh;
-  int nx, pml_x0, pml_x1h;
+  int ny, nx, pml_x0, pml_x1h;
   bool cq_batched;
   __device__ __forceinline__ TIDE_DTYPE operator()(int64_t base, int y,
                                                    int x) const {
@@ -1131,7 +1174,8 @@ __device__ __forceinline__ void apply_backward_h_adj_cell(
     TIDE_DTYPE const *const byh, TIDE_DTYPE const *const axh,
     TIDE_DTYPE const *const bxh, TIDE_DTYPE const *const kyh,
     TIDE_DTYPE const *const kxh, int64_t const shot_idx, int64_t const y,
-    int64_t const x) {
+    int64_t const x, TMDeviceConfig const config) {
+  TM_BIND_DEVICE_GRID();
   int64_t const j = y * nx + x;
   int64_t const i = shot_idx * shot_numel + j;
   TIDE_DTYPE const cq_val = cq_batched ? cq[i] : cq[j];
@@ -1152,9 +1196,9 @@ __device__ __forceinline__ void apply_backward_h_adj_cell(
   TIDE_DTYPE const ca_val = ca_batched ? ca[i] : ca[j];
   lambda_ey[i] = ca_val * lambda_ey[i];
   FusedRawEyZAcc raw_eyz{cq, lambda_hx, m_lambda_ey_z, ayh, byh, kyh,
-                        (int)ny, (int)pml_y0, pml_y1h, cq_batched};
+                        (int)ny, (int)nx, (int)pml_y0, pml_y1h, cq_batched};
   FusedRawEyXAcc raw_eyx{cq, lambda_hz, m_lambda_ey_x, axh, bxh, kxh,
-                        (int)nx, (int)pml_x0, pml_x1h, cq_batched};
+                        (int)ny, (int)nx, (int)pml_x0, pml_x1h, cq_batched};
   ::tide::ConstAccessor ones;
   lambda_ey[i] += ::tide::DiffAdjoint<TIDE_STENCIL>::diff_yh1_adj(
                       raw_eyz, ones, shot_idx * shot_numel, (int)y, (int)x,
@@ -1170,7 +1214,9 @@ __global__ __launch_bounds__(256) void backward_kernel_h_adj_fused(
     TIDE_DTYPE const *m_lambda_ey_x, TIDE_DTYPE const *m_lambda_ey_z,
     TIDE_DTYPE *m_lambda_ey_x_next, TIDE_DTYPE *m_lambda_ey_z_next,
     TIDE_DTYPE const *ayh, TIDE_DTYPE const *byh, TIDE_DTYPE const *axh,
-    TIDE_DTYPE const *bxh, TIDE_DTYPE const *kyh, TIDE_DTYPE const *kxh) {
+    TIDE_DTYPE const *bxh, TIDE_DTYPE const *kyh, TIDE_DTYPE const *kxh,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -1184,7 +1230,7 @@ __global__ __launch_bounds__(256) void backward_kernel_h_adj_fused(
   apply_backward_h_adj_cell(
       ca, cq, lambda_hx, lambda_hz, lambda_ey, m_lambda_ey_x,
       m_lambda_ey_z, m_lambda_ey_x_next, m_lambda_ey_z_next, ayh, byh, axh,
-      bxh, kyh, kxh, shot_idx, y, x);
+      bxh, kyh, kxh, shot_idx, y, x, config);
 }
 
 __global__ __launch_bounds__(256) void backward_kernel_h_adj_fused_dual(
@@ -1196,7 +1242,9 @@ __global__ __launch_bounds__(256) void backward_kernel_h_adj_fused_dual(
     TIDE_DTYPE const *m_eta_ey_x, TIDE_DTYPE const *m_eta_ey_z,
     TIDE_DTYPE *m_eta_ey_x_next, TIDE_DTYPE *m_eta_ey_z_next,
     TIDE_DTYPE const *ayh, TIDE_DTYPE const *byh, TIDE_DTYPE const *axh,
-    TIDE_DTYPE const *bxh, TIDE_DTYPE const *kyh, TIDE_DTYPE const *kxh) {
+    TIDE_DTYPE const *bxh, TIDE_DTYPE const *kyh, TIDE_DTYPE const *kxh,
+    TMDeviceConfig const config) {
+  TM_BIND_DEVICE_SHAPE();
   int64_t const x =
       (int64_t)blockIdx.x * blockDim.x + (int64_t)threadIdx.x;
   int64_t const y =
@@ -1210,11 +1258,11 @@ __global__ __launch_bounds__(256) void backward_kernel_h_adj_fused_dual(
   apply_backward_h_adj_cell(
       ca, cq, lambda_hx, lambda_hz, lambda_ey, m_lambda_ey_x,
       m_lambda_ey_z, m_lambda_ey_x_next, m_lambda_ey_z_next, ayh, byh, axh,
-      bxh, kyh, kxh, shot_idx, y, x);
+      bxh, kyh, kxh, shot_idx, y, x, config);
   apply_backward_h_adj_cell(
       ca, cq, eta_hx, eta_hz, eta_ey, m_eta_ey_x, m_eta_ey_z,
       m_eta_ey_x_next, m_eta_ey_z_next, ayh, byh, axh, bxh, kyh, kxh,
-      shot_idx, y, x);
+      shot_idx, y, x, config);
 }
 
 static inline void swap_adjoint_memory(TIDE_DTYPE *&current,
@@ -1226,6 +1274,7 @@ static inline void swap_adjoint_memory(TIDE_DTYPE *&current,
 
 static inline void launch_backward_step_fused(
     TMForwardLaunchConfig const &launch_cfg, cudaStream_t const stream,
+    TMDeviceConfig const config,
     TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
     TIDE_DTYPE const *const cq, TIDE_DTYPE *const lambda_ey,
     TIDE_DTYPE *const lambda_hx, TIDE_DTYPE *const lambda_hz,
@@ -1242,13 +1291,13 @@ static inline void launch_backward_step_fused(
   backward_kernel_e_adj_fused<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                                 stream>>>(
       cb, lambda_ey, lambda_hx, lambda_hz, m_hx_z, m_hz_x, next_m_hx_z,
-      next_m_hz_x, ay, by, ax, bx, ky, kx);
+      next_m_hz_x, ay, by, ax, bx, ky, kx, config);
   swap_adjoint_memory(m_hx_z, next_m_hx_z);
   swap_adjoint_memory(m_hz_x, next_m_hz_x);
   backward_kernel_h_adj_fused<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                                 stream>>>(
       ca, cq, lambda_hx, lambda_hz, lambda_ey, m_ey_x, m_ey_z, next_m_ey_x,
-      next_m_ey_z, ayh, byh, axh, bxh, kyh, kxh);
+      next_m_ey_z, ayh, byh, axh, bxh, kyh, kxh, config);
   swap_adjoint_memory(m_ey_x, next_m_ey_x);
   swap_adjoint_memory(m_ey_z, next_m_ey_z);
 }
@@ -1275,10 +1324,209 @@ static inline void copy_adjoint_memory_if_needed(
   }
 }
 
+template <typename T>
+__device__ __forceinline__ void atomic_add_material(T *address, T value) {
+  atomicAdd(address, value);
+}
+
+__global__ void prepare_material_kernel(
+    TIDE_DTYPE const *__restrict const epsilon,
+    TIDE_DTYPE const *__restrict const sigma,
+    TIDE_DTYPE const *__restrict const mu,
+    TIDE_DTYPE *__restrict const ca, TIDE_DTYPE *__restrict const cb,
+    TIDE_DTYPE *__restrict const cq, TIDE_DTYPE const dt,
+    int64_t const numel) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= numel) {
+    return;
+  }
+  TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+  TIDE_DTYPE const denominator =
+      epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+  ca[i] = (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+  cb[i] = dt / denominator;
+  cq[i] = dt / (kMu0 * mu[i]);
+}
+
+__global__ void prepare_born_material_kernel(
+    TIDE_DTYPE const *__restrict const epsilon,
+    TIDE_DTYPE const *__restrict const sigma,
+    TIDE_DTYPE const *__restrict const mu,
+    TIDE_DTYPE const *__restrict const depsilon,
+    TIDE_DTYPE const *__restrict const dsigma,
+    TIDE_DTYPE *__restrict const ca, TIDE_DTYPE *__restrict const cb,
+    TIDE_DTYPE *__restrict const cq, TIDE_DTYPE *__restrict const dca,
+    TIDE_DTYPE *__restrict const dcb, TIDE_DTYPE const dt,
+    int64_t const numel) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= numel) {
+    return;
+  }
+  TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+  TIDE_DTYPE const denominator =
+      epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+  TIDE_DTYPE const ca_value =
+      (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+  TIDE_DTYPE const cb_value = dt / denominator;
+  ca[i] = ca_value;
+  cb[i] = cb_value;
+  cq[i] = dt / (kMu0 * mu[i]);
+  TIDE_DTYPE const cb_sq = cb_value * cb_value;
+  dca[i] = ((TIDE_DTYPE)1 - ca_value) * cb_value / dt * kEp0 *
+               depsilon[i] -
+           (TIDE_DTYPE)0.5 * ((TIDE_DTYPE)1 + ca_value) * cb_value *
+               dsigma[i];
+  dcb[i] = -cb_sq / dt * kEp0 * depsilon[i] -
+           (TIDE_DTYPE)0.5 * cb_sq * dsigma[i];
+}
+
+__global__ void prepare_source_kernel(
+    TIDE_DTYPE const *__restrict const source,
+    TIDE_DTYPE const *__restrict const cb,
+    int64_t const *__restrict const sources_i,
+    TIDE_DTYPE *__restrict const f, TIDE_DTYPE const source_coeff,
+    int64_t const sample_count, int64_t const n_shots_h,
+    int64_t const n_sources_h, int64_t const model_numel,
+    bool const cb_batched_h) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= sample_count) {
+    return;
+  }
+  int64_t const shot = (i / n_sources_h) % n_shots_h;
+  int64_t const source_idx = i % n_sources_h;
+  int64_t const model_idx = sources_i[shot * n_sources_h + source_idx];
+  if (model_idx < 0 || model_idx >= model_numel) {
+    f[i] = (TIDE_DTYPE)0;
+    return;
+  }
+  int64_t const cb_idx = (cb_batched_h ? shot * model_numel : 0) + model_idx;
+  f[i] = source[i] * cb[cb_idx] * source_coeff;
+}
+
+__global__ void source_vjp_kernel(
+    TIDE_DTYPE const *__restrict const source,
+    TIDE_DTYPE const *__restrict const cb,
+    int64_t const *__restrict const sources_i,
+    TIDE_DTYPE const *__restrict const grad_f,
+    TIDE_DTYPE *__restrict const grad_source,
+    TIDE_DTYPE *__restrict const grad_epsilon,
+    TIDE_DTYPE *__restrict const grad_sigma,
+    TIDE_DTYPE const source_coeff, TIDE_DTYPE const dt,
+    int64_t const sample_count, int64_t const n_shots_h,
+    int64_t const n_sources_h, int64_t const model_numel,
+    bool const cb_batched_h, bool const epsilon_requires_grad,
+    bool const sigma_requires_grad) {
+  int64_t const i =
+      (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+  if (i >= sample_count) {
+    return;
+  }
+  int64_t const shot = (i / n_sources_h) % n_shots_h;
+  int64_t const source_idx = i % n_sources_h;
+  int64_t const model_idx = sources_i[shot * n_sources_h + source_idx];
+  if (model_idx < 0 || model_idx >= model_numel) {
+    if (grad_source != nullptr) {
+      grad_source[i] = (TIDE_DTYPE)0;
+    }
+    return;
+  }
+  int64_t const output_idx =
+      (cb_batched_h ? shot * model_numel : 0) + model_idx;
+  TIDE_DTYPE const cb_value = cb[output_idx];
+  TIDE_DTYPE const adjoint = grad_f[i];
+  if (grad_source != nullptr) {
+    grad_source[i] = adjoint * cb_value * source_coeff;
+  }
+  TIDE_DTYPE const common =
+      adjoint * source[i] * source_coeff * cb_value * cb_value;
+  if (epsilon_requires_grad && grad_epsilon != nullptr) {
+    atomic_add_material(grad_epsilon + output_idx, -common * kEp0 / dt);
+  }
+  if (sigma_requires_grad && grad_sigma != nullptr) {
+    atomic_add_material(
+        grad_sigma + output_idx, -(TIDE_DTYPE)0.5 * common);
+  }
+}
+
+
 } // namespace
 
+extern "C" void FUNC(prepare_material)(
+    TIDE_DTYPE const *const epsilon, TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu, TIDE_DTYPE *const ca, TIDE_DTYPE *const cb,
+    TIDE_DTYPE *const cq, TIDE_DTYPE const dt, int64_t const numel,
+    int64_t const device, void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int const threads = 256;
+  int64_t const blocks = (numel + threads - 1) / threads;
+  prepare_material_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      epsilon, sigma, mu, ca, cb, cq, dt, numel);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+extern "C" void FUNC(prepare_born_material)(
+    TIDE_DTYPE const *const epsilon, TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu, TIDE_DTYPE const *const depsilon,
+    TIDE_DTYPE const *const dsigma, TIDE_DTYPE *const ca,
+    TIDE_DTYPE *const cb, TIDE_DTYPE *const cq, TIDE_DTYPE *const dca,
+    TIDE_DTYPE *const dcb, TIDE_DTYPE const dt, int64_t const numel,
+    int64_t const device, void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int const threads = 256;
+  int64_t const blocks = (numel + threads - 1) / threads;
+  prepare_born_material_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      epsilon, sigma, mu, depsilon, dsigma, ca, cb, cq, dca, dcb, dt, numel);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+
+extern "C" void FUNC(prepare_source)(
+    TIDE_DTYPE const *const source, TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i, TIDE_DTYPE *const f,
+    TIDE_DTYPE const source_coeff, int64_t const nt,
+    int64_t const n_shots_h, int64_t const n_sources_h,
+    int64_t const model_numel, bool const cb_batched_h, int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int64_t const sample_count = nt * n_shots_h * n_sources_h;
+  int const threads = 256;
+  int64_t const blocks = (sample_count + threads - 1) / threads;
+  prepare_source_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      source, cb, sources_i, f, source_coeff, sample_count, n_shots_h,
+      n_sources_h, model_numel, cb_batched_h);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
+extern "C" void FUNC(source_vjp)(
+    TIDE_DTYPE const *const source, TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i, TIDE_DTYPE const *const grad_f,
+    TIDE_DTYPE *const grad_source, TIDE_DTYPE *const grad_epsilon,
+    TIDE_DTYPE *const grad_sigma, TIDE_DTYPE const source_coeff,
+    TIDE_DTYPE const dt, int64_t const nt, int64_t const n_shots_h,
+    int64_t const n_sources_h, int64_t const model_numel,
+    bool const cb_batched_h, bool const epsilon_requires_grad,
+    bool const sigma_requires_grad, int64_t const device,
+    void *const compute_stream_handle) {
+  cudaSetDevice((int)device);
+  cudaStream_t const stream_compute = resolve_cuda_stream(compute_stream_handle);
+  int64_t const sample_count = nt * n_shots_h * n_sources_h;
+  int const threads = 256;
+  int64_t const blocks = (sample_count + threads - 1) / threads;
+  source_vjp_kernel<<<(unsigned)blocks, threads, 0, stream_compute>>>(
+      source, cb, sources_i, grad_f, grad_source, grad_epsilon, grad_sigma,
+      source_coeff, dt, sample_count, n_shots_h, n_sources_h, model_numel,
+      cb_batched_h, epsilon_requires_grad, sigma_requires_grad);
+  tide::cuda_check_or_abort(cudaGetLastError(), __FILE__, __LINE__);
+}
+
 // Forward propagation function
-extern "C" void FUNC(forward)(
+static void FUNC(forward_no_storage)(
     TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
     TIDE_DTYPE const *const cq, TIDE_DTYPE const *const f, TIDE_DTYPE *const ey,
     TIDE_DTYPE *const hx, TIDE_DTYPE *const hz, TIDE_DTYPE *const m_ey_x,
@@ -1311,11 +1559,10 @@ extern "C" void FUNC(forward)(
       resolve_cuda_stream(compute_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
@@ -1325,38 +1572,42 @@ extern "C" void FUNC(forward)(
       forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                          stream_compute>>>(
           cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh,
-          ky, kyh, kx, kxh);
+          ky, kyh, kx, kxh, device_config);
     }
     if (has_dispersion) {
       forward_kernel_e_debye<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                                stream_compute>>>(
           ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ey_prev, debye_cp, polarization,
-          n_poles_h, ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh);
+          n_poles_h, ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh,
+          device_config);
     }
     else {
       forward_kernel_e<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                          stream_compute>>>(
           ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ay, ayh, ax, axh, by, byh, bx,
-          bxh, ky, kyh, kx, kxh);
+          bxh, ky, kyh, kx, kxh, device_config);
     }
 
     if (n_sources_per_shot_h > 0) {
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          ey, f + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          ey, f + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
     }
 
     if (has_dispersion) {
       update_polarization_debye<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                                   stream_compute>>>(
-          ey_prev, ey, debye_a, debye_b, polarization, n_poles_h);
+          ey_prev, ey, debye_a, debye_b, polarization, n_poles_h,
+          device_config);
     }
 
     if (n_receivers_per_shot_h > 0) {
       record_receivers_ey<<<launch_cfg.dimGridReceivers,
                             launch_cfg.dimBlockReceivers, 0,
                             stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h, ey, receivers_i);
+          r + t * n_shots_h * n_receivers_per_shot_h, ey, receivers_i,
+          device_config);
     }
   };
 
@@ -1368,15 +1619,15 @@ extern "C" void FUNC(forward)(
 }
 
 
-extern "C" void FUNC(forward_with_storage)(
+extern "C" void FUNC(forward)(
     TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
     TIDE_DTYPE const *const cq, TIDE_DTYPE const *const f, TIDE_DTYPE *const ey,
     TIDE_DTYPE *const hx, TIDE_DTYPE *const hz, TIDE_DTYPE *const m_ey_x,
     TIDE_DTYPE *const m_ey_z, TIDE_DTYPE *const m_hx_z,
-    TIDE_DTYPE *const m_hz_x, TIDE_DTYPE *const r, void *const ey_store_1,
-    void *const ey_store_3, char const *const *const ey_filenames,
-    void *const curl_store_1, void *const curl_store_3,
-    char const *const *const curl_filenames, TIDE_DTYPE const *const ay,
+    TIDE_DTYPE *const m_hz_x, TIDE_DTYPE const *const debye_a,
+    TIDE_DTYPE const *const debye_b, TIDE_DTYPE const *const debye_cp,
+    TIDE_DTYPE *const polarization, TIDE_DTYPE *const ey_prev,
+    TIDE_DTYPE *const r, int64_t const n_poles_h, TIDE_DTYPE const *const ay,
     TIDE_DTYPE const *const by, TIDE_DTYPE const *const ayh,
     TIDE_DTYPE const *const byh, TIDE_DTYPE const *const ax,
     TIDE_DTYPE const *const bx, TIDE_DTYPE const *const axh,
@@ -1387,104 +1638,81 @@ extern "C" void FUNC(forward_with_storage)(
     tide_scalar_t const rdx_h, tide_scalar_t const dt_h, int64_t const nt,
     int64_t const n_shots_h, int64_t const ny_h, int64_t const nx_h,
     int64_t const n_sources_per_shot_h, int64_t const n_receivers_per_shot_h,
-    int64_t const step_ratio_h, int64_t const storage_mode_h,
-    int64_t const storage_format_h,
-    int64_t const shot_bytes_uncomp_h, bool const ca_requires_grad,
-    bool const cb_requires_grad, bool const ca_batched_h,
-    bool const cb_batched_h, bool const cq_batched_h, int64_t const start_t,
-    int64_t const pml_y0_h, int64_t const pml_x0_h, int64_t const pml_y1_h,
-    int64_t const pml_x1_h, int64_t const n_threads, int64_t const device,
-    void *const compute_stream_handle, void *const storage_stream_handle) {
+    int64_t const step_ratio_h, bool const has_dispersion,
+    bool const ca_batched_h, bool const cb_batched_h, bool const cq_batched_h,
+    int64_t const start_t, int64_t const pml_y0_h, int64_t const pml_x0_h,
+    int64_t const pml_y1_h, int64_t const pml_x1_h, int64_t const n_threads,
+    int64_t const device, void *const compute_stream_handle,
+    TideForwardStorage const *const storage) {
+  if (storage == nullptr) {
+    FUNC(forward_no_storage)(
+        ca, cb, cq, f, ey, hx, hz, m_ey_x, m_ey_z, m_hx_z, m_hz_x,
+        debye_a, debye_b, debye_cp, polarization, ey_prev, r, n_poles_h,
+        ay, by, ayh, byh, ax, bx, axh, bxh, ky, kyh, kx, kxh,
+        sources_i, receivers_i, rdy_h, rdx_h, dt_h, nt, n_shots_h, ny_h, nx_h,
+        n_sources_per_shot_h, n_receivers_per_shot_h, step_ratio_h,
+        has_dispersion, ca_batched_h, cb_batched_h, cq_batched_h, start_t,
+        pml_y0_h, pml_x0_h, pml_y1_h, pml_x1_h, n_threads, device,
+        compute_stream_handle);
+    return;
+  }
+  if (has_dispersion) {
+    fprintf(stderr, "TM2D dispersion with snapshot storage is unsupported\n");
+    abort();
+  }
+  void *const ey_store_1 = storage->slots[0].store_1;
+  void *const ey_store_3 = storage->slots[0].store_3;
+  char const *const *const ey_filenames = storage->slots[0].filenames;
+  void *const curl_store_1 = storage->slots[1].store_1;
+  void *const curl_store_3 = storage->slots[1].store_3;
+  char const *const *const curl_filenames = storage->slots[1].filenames;
+  int64_t const storage_mode_h = storage->mode;
+  int64_t const storage_format_h = storage->format;
+  int64_t const shot_bytes_uncomp_h = storage->shot_bytes_uncomp;
+  bool const ca_requires_grad = storage->ca_requires_grad;
+  bool const cb_requires_grad = storage->cb_requires_grad;
+  void *const storage_stream_handle = storage->stream;
 
   cudaSetDevice(device);
   (void)n_threads;
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
   size_t const bytes_per_step_store =
       (size_t)shot_bytes_uncomp_h * (size_t)n_shots_h;
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
-  bool const use_storage_pipeline =
-      (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) &&
-      (ca_requires_grad || cb_requires_grad) && stream_storage != nullptr &&
-      stream_storage != stream_compute;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
 
-  void *async_disk_ey = nullptr;
-  void *async_disk_curl = nullptr;
-  if (storage_mode_h == STORAGE_DISK) {
-    if (ca_requires_grad)
-      async_disk_ey =
-          storage_async_disk_open(ey_filenames[0], true, NUM_BUFFERS);
-    if (cb_requires_grad)
-      async_disk_curl =
-          storage_async_disk_open(curl_filenames[0], true, NUM_BUFFERS);
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(storage_done_events.events[i], stream_storage),
-          __FILE__, __LINE__);
-    }
-  }
 
   auto run_step = [&](int64_t t) {
     bool const store_step = ((t % step_ratio_h) == 0);
     bool const store_ey = store_step && ca_requires_grad;
     bool const store_curl = store_step && cb_requires_grad;
     bool const want_store = store_ey || store_curl;
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    if (want_store) {
-      int64_t const step_idx = t / step_ratio_h;
-      slot = (int)(step_idx % NUM_BUFFERS);
-      if (use_storage_pipeline) {
-        slot_storage_done = storage_done_events.events[slot];
-        slot_compute_done = compute_done_events.events[slot];
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_compute, slot_storage_done, 0),
-            __FILE__, __LINE__);
-      }
-    }
 
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-        kyh, kx, kxh);
+        kyh, kx, kxh, device_config);
     if (want_store) {
       int64_t const step_idx = t / step_ratio_h;
-      size_t const store1_offset = ring_storage_offset_bytes(
-          step_idx, storage_mode_h, bytes_per_step_store);
-      size_t const store3_offset = host_storage_offset_bytes(
-          step_idx, storage_mode_h, bytes_per_step_store);
+      size_t const store1_offset =
+          storage_offset_bytes(step_idx, bytes_per_step_store);
 
       void *__restrict const ey_store_1_t =
           (uint8_t *)ey_store_1 + store1_offset;
-      void *__restrict const ey_store_3_t = (uint8_t *)ey_store_3 + store3_offset;
 
       void *__restrict const curl_store_1_t =
           (uint8_t *)curl_store_1 + store1_offset;
-      void *__restrict const curl_store_3_t =
-          (uint8_t *)curl_store_3 + store3_offset;
 
       if (storage_bf16_h) {
         forward_kernel_e_with_storage_bf16<<<launch_cfg.dimGrid,
@@ -1493,7 +1721,8 @@ extern "C" void FUNC(forward_with_storage)(
             ca, cb, hx, hz, ey, m_hx_z, m_hz_x,
             store_ey ? (__nv_bfloat16 *)ey_store_1_t : nullptr,
             store_curl ? (__nv_bfloat16 *)curl_store_1_t : nullptr, ay, ayh, ax,
-            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl);
+            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl,
+            device_config);
       } else {
         forward_kernel_e_with_storage<<<launch_cfg.dimGrid,
                                         launch_cfg.dimBlock, 0,
@@ -1501,96 +1730,30 @@ extern "C" void FUNC(forward_with_storage)(
             ca, cb, hx, hz, ey, m_hx_z, m_hz_x,
             store_ey ? (TIDE_DTYPE *)ey_store_1_t : nullptr,
             store_curl ? (TIDE_DTYPE *)curl_store_1_t : nullptr, ay, ayh, ax,
-            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl);
+            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl,
+            device_config);
       }
 
-      if (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) {
-        cudaStream_t save_stream = stream_compute;
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-              __LINE__);
-          tide::cuda_check_or_abort(
-              cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-              __FILE__, __LINE__);
-          save_stream = stream_storage;
-        }
-        if (storage_mode_h == STORAGE_DISK) {
-          int64_t const file_offset =
-              step_idx * (int64_t)bytes_per_step_store;
-          if (store_ey) {
-            storage_async_disk_wait_slot(async_disk_ey, slot);
-            tide::cuda_check_or_abort(
-                cudaMemcpyAsync(ey_store_3_t, ey_store_1_t,
-                                bytes_per_step_store, cudaMemcpyDeviceToHost,
-                                save_stream),
-                __FILE__, __LINE__);
-            cudaEvent_t ready_event = nullptr;
-            tide::cuda_check_or_abort(
-                cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-                __FILE__, __LINE__);
-            tide::cuda_check_or_abort(
-                cudaEventRecord(ready_event, save_stream), __FILE__, __LINE__);
-            storage_async_disk_enqueue_write(
-                async_disk_ey, slot, ey_store_3_t, bytes_per_step_store,
-                file_offset, ready_event);
-          }
-          if (store_curl) {
-            storage_async_disk_wait_slot(async_disk_curl, slot);
-            tide::cuda_check_or_abort(
-                cudaMemcpyAsync(curl_store_3_t, curl_store_1_t,
-                                bytes_per_step_store, cudaMemcpyDeviceToHost,
-                                save_stream),
-                __FILE__, __LINE__);
-            cudaEvent_t ready_event = nullptr;
-            tide::cuda_check_or_abort(
-                cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-                __FILE__, __LINE__);
-            tide::cuda_check_or_abort(
-                cudaEventRecord(ready_event, save_stream), __FILE__, __LINE__);
-            storage_async_disk_enqueue_write(
-                async_disk_curl, slot, curl_store_3_t, bytes_per_step_store,
-                file_offset, ready_event);
-          }
-        } else {
-          if (store_ey) {
-            storage_copy_snapshot_d2h(ey_store_1_t, ey_store_3_t,
-                                      (size_t)shot_bytes_uncomp_h,
-                                      (size_t)n_shots_h, save_stream);
-          }
-          if (store_curl) {
-            storage_copy_snapshot_d2h(curl_store_1_t, curl_store_3_t,
-                                      (size_t)shot_bytes_uncomp_h,
-                                      (size_t)n_shots_h, save_stream);
-          }
-        }
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_storage_done, save_stream), __FILE__,
-              __LINE__);
-        }
-      } else {
-        (void)slot_storage_done;
-        (void)slot_compute_done;
-      }
     } else {
       forward_kernel_e<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                          stream_compute>>>(
           ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ay, ayh, ax, axh, by, byh, bx,
-          bxh, ky, kyh, kx, kxh);
+          bxh, ky, kyh, kx, kxh, device_config);
     }
 
     if (n_sources_per_shot_h > 0) {
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          ey, f + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          ey, f + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
     }
 
     if (n_receivers_per_shot_h > 0) {
       record_receivers_ey<<<launch_cfg.dimGridReceivers,
                             launch_cfg.dimBlockReceivers, 0,
                             stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h, ey, receivers_i);
+          r + t * n_shots_h * n_receivers_per_shot_h, ey, receivers_i,
+          device_config);
     }
   };
 
@@ -1598,12 +1761,6 @@ extern "C" void FUNC(forward_with_storage)(
     run_step(t);
   }
 
-  if (use_storage_pipeline) {
-    tide::cuda_check_or_abort(cudaStreamSynchronize(stream_storage), __FILE__,
-                              __LINE__);
-  }
-  storage_async_disk_close(async_disk_ey);
-  storage_async_disk_close(async_disk_curl);
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
 }
@@ -1643,11 +1800,10 @@ extern "C" void FUNC(born_forward)(
       resolve_cuda_stream(compute_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
@@ -1656,37 +1812,40 @@ extern "C" void FUNC(born_forward)(
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-        kyh, kx, kxh);
+        kyh, kx, kxh, device_config);
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, dey, dhx, dhz, dm_ey_x, dm_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh,
-        ky, kyh, kx, kxh);
+        ky, kyh, kx, kxh, device_config);
     born_forward_kernel_e_with_storage<<<launch_cfg.dimGrid, launch_cfg.dimBlock,
                                          0, stream_compute>>>(
         ca, cb, dca, dcb, hx, hz, ey, m_hx_z, m_hz_x, dhx, dhz, dey, dm_hx_z,
         dm_hz_x, nullptr, nullptr, nullptr, nullptr, ay, ayh, ax, axh, by, byh,
-        bx, bxh, ky, kyh, kx, kxh, false, false);
+        bx, bxh, ky, kyh, kx, kxh, false, false, device_config);
 
     if (n_sources_per_shot_h > 0) {
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          ey, f0 + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          ey, f0 + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
     }
 
     if (n_receivers_per_shot_h > 0) {
       record_receivers_ey<<<launch_cfg.dimGridReceivers,
                             launch_cfg.dimBlockReceivers, 0,
                             stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i);
+          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i,
+          device_config);
       if (background_r != nullptr) {
         record_receivers_ey<<<launch_cfg.dimGridReceivers,
                               launch_cfg.dimBlockReceivers, 0,
                               stream_compute>>>(
             background_r + t * n_shots_h * n_receivers_per_shot_h, ey,
-            receivers_i);
+            receivers_i, device_config);
       }
     }
   };
@@ -1737,97 +1896,48 @@ extern "C" void FUNC(born_forward_with_storage)(
   (void)n_threads;
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
   size_t const bytes_per_step_store =
       (size_t)shot_bytes_uncomp_h * (size_t)n_shots_h;
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
-  bool const use_storage_pipeline =
-      (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) &&
-      (ca_requires_grad || cb_requires_grad) && stream_storage != nullptr &&
-      stream_storage != stream_compute;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
 
-  void *async_disk_ey = nullptr;
-  void *async_disk_curl = nullptr;
-  if (storage_mode_h == STORAGE_DISK) {
-    if (ca_requires_grad)
-      async_disk_ey =
-          storage_async_disk_open(ey_filenames[0], true, NUM_BUFFERS);
-    if (cb_requires_grad)
-      async_disk_curl =
-          storage_async_disk_open(curl_filenames[0], true, NUM_BUFFERS);
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(storage_done_events.events[i], stream_storage),
-          __FILE__, __LINE__);
-    }
-  }
 
   auto run_step = [&](int64_t t) {
     bool const store_step = ((t % step_ratio_h) == 0);
     bool const store_ey = store_step && ca_requires_grad;
     bool const store_curl = store_step && cb_requires_grad;
     bool const want_store = store_ey || store_curl;
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    if (want_store) {
-      int64_t const step_idx = t / step_ratio_h;
-      slot = (int)(step_idx % NUM_BUFFERS);
-      if (use_storage_pipeline) {
-        slot_storage_done = storage_done_events.events[slot];
-        slot_compute_done = compute_done_events.events[slot];
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_compute, slot_storage_done, 0),
-            __FILE__, __LINE__);
-      }
-    }
 
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-        kyh, kx, kxh);
+        kyh, kx, kxh, device_config);
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, dey, dhx, dhz, dm_ey_x, dm_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh,
-        ky, kyh, kx, kxh);
+        ky, kyh, kx, kxh, device_config);
 
     if (want_store) {
       int64_t const step_idx = t / step_ratio_h;
-      size_t const store1_offset = ring_storage_offset_bytes(
-          step_idx, storage_mode_h, bytes_per_step_store);
-      size_t const store3_offset = host_storage_offset_bytes(
-          step_idx, storage_mode_h, bytes_per_step_store);
+      size_t const store1_offset =
+          storage_offset_bytes(step_idx, bytes_per_step_store);
       size_t const direct_store_offset =
           (size_t)step_idx * bytes_per_step_store;
 
       void *__restrict const ey_store_1_t =
           (uint8_t *)ey_store_1 + store1_offset;
-      void *__restrict const ey_store_3_t = (uint8_t *)ey_store_3 + store3_offset;
       void *__restrict const curl_store_1_t =
           (uint8_t *)curl_store_1 + store1_offset;
-      void *__restrict const curl_store_3_t =
-          (uint8_t *)curl_store_3 + store3_offset;
       void *__restrict const dey_store_t =
           dey_store != nullptr
               ? (uint8_t *)dey_store + direct_store_offset
@@ -1846,7 +1956,7 @@ extern "C" void FUNC(born_forward_with_storage)(
             store_curl ? (__nv_bfloat16 *)curl_store_1_t : nullptr,
             (__nv_bfloat16 *)dey_store_t, (__nv_bfloat16 *)dcurl_store_t, ay,
             ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey,
-            store_curl);
+            store_curl, device_config);
       } else {
         born_forward_kernel_e_with_storage<<<launch_cfg.dimGrid,
                                              launch_cfg.dimBlock, 0,
@@ -1855,104 +1965,43 @@ extern "C" void FUNC(born_forward_with_storage)(
             dm_hx_z, dm_hz_x, store_ey ? (TIDE_DTYPE *)ey_store_1_t : nullptr,
             store_curl ? (TIDE_DTYPE *)curl_store_1_t : nullptr,
             (TIDE_DTYPE *)dey_store_t, (TIDE_DTYPE *)dcurl_store_t, ay, ayh, ax,
-            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl);
+            axh, by, byh, bx, bxh, ky, kyh, kx, kxh, store_ey, store_curl,
+            device_config);
       }
 
-      if (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) {
-        cudaStream_t save_stream = stream_compute;
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-              __LINE__);
-          tide::cuda_check_or_abort(
-              cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-              __FILE__, __LINE__);
-          save_stream = stream_storage;
-        }
-        if (storage_mode_h == STORAGE_DISK) {
-          int64_t const file_offset =
-              step_idx * (int64_t)bytes_per_step_store;
-          if (store_ey) {
-            storage_async_disk_wait_slot(async_disk_ey, slot);
-            tide::cuda_check_or_abort(
-                cudaMemcpyAsync(ey_store_3_t, ey_store_1_t,
-                                bytes_per_step_store, cudaMemcpyDeviceToHost,
-                                save_stream),
-                __FILE__, __LINE__);
-            cudaEvent_t ready_event = nullptr;
-            tide::cuda_check_or_abort(
-                cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-                __FILE__, __LINE__);
-            tide::cuda_check_or_abort(
-                cudaEventRecord(ready_event, save_stream), __FILE__, __LINE__);
-            storage_async_disk_enqueue_write(
-                async_disk_ey, slot, ey_store_3_t, bytes_per_step_store,
-                file_offset, ready_event);
-          }
-          if (store_curl) {
-            storage_async_disk_wait_slot(async_disk_curl, slot);
-            tide::cuda_check_or_abort(
-                cudaMemcpyAsync(curl_store_3_t, curl_store_1_t,
-                                bytes_per_step_store, cudaMemcpyDeviceToHost,
-                                save_stream),
-                __FILE__, __LINE__);
-            cudaEvent_t ready_event = nullptr;
-            tide::cuda_check_or_abort(
-                cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-                __FILE__, __LINE__);
-            tide::cuda_check_or_abort(
-                cudaEventRecord(ready_event, save_stream), __FILE__, __LINE__);
-            storage_async_disk_enqueue_write(
-                async_disk_curl, slot, curl_store_3_t, bytes_per_step_store,
-                file_offset, ready_event);
-          }
-        } else {
-          if (store_ey) {
-            storage_copy_snapshot_d2h(ey_store_1_t, ey_store_3_t,
-                                      (size_t)shot_bytes_uncomp_h,
-                                      (size_t)n_shots_h, save_stream);
-          }
-          if (store_curl) {
-            storage_copy_snapshot_d2h(curl_store_1_t, curl_store_3_t,
-                                      (size_t)shot_bytes_uncomp_h,
-                                      (size_t)n_shots_h, save_stream);
-          }
-        }
-        if (use_storage_pipeline) {
-          tide::cuda_check_or_abort(
-              cudaEventRecord(slot_storage_done, save_stream), __FILE__,
-              __LINE__);
-        }
-      }
     } else {
       born_forward_kernel_e_with_storage<<<launch_cfg.dimGrid,
                                            launch_cfg.dimBlock, 0,
                                            stream_compute>>>(
           ca, cb, dca, dcb, hx, hz, ey, m_hx_z, m_hz_x, dhx, dhz, dey,
           dm_hx_z, dm_hz_x, nullptr, nullptr, nullptr, nullptr, ay, ayh, ax,
-          axh, by, byh, bx, bxh, ky, kyh, kx, kxh, false, false);
+          axh, by, byh, bx, bxh, ky, kyh, kx, kxh, false, false,
+          device_config);
     }
 
     if (n_sources_per_shot_h > 0) {
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          ey, f0 + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          ey, f0 + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
     }
 
     if (n_receivers_per_shot_h > 0) {
       record_receivers_ey<<<launch_cfg.dimGridReceivers,
                             launch_cfg.dimBlockReceivers, 0,
                             stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i);
+          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i,
+          device_config);
       if (background_r != nullptr) {
         record_receivers_ey<<<launch_cfg.dimGridReceivers,
                               launch_cfg.dimBlockReceivers, 0,
                               stream_compute>>>(
             background_r + t * n_shots_h * n_receivers_per_shot_h, ey,
-            receivers_i);
+            receivers_i, device_config);
       }
     }
   };
@@ -1961,12 +2010,6 @@ extern "C" void FUNC(born_forward_with_storage)(
     run_step(t);
   }
 
-  if (use_storage_pipeline) {
-    tide::cuda_check_or_abort(cudaStreamSynchronize(stream_storage), __FILE__,
-                              __LINE__);
-  }
-  storage_async_disk_close(async_disk_ey);
-  storage_async_disk_close(async_disk_curl);
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
 }
@@ -2017,11 +2060,10 @@ extern "C" void FUNC(born_tangent_forward_with_storage)(
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
 
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
 
@@ -2029,7 +2071,7 @@ extern "C" void FUNC(born_tangent_forward_with_storage)(
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, dey, dhx, dhz, dm_ey_x, dm_ey_z, ay, ayh, ax, axh, by, byh, bx,
-        bxh, ky, kyh, kx, kxh);
+        bxh, ky, kyh, kx, kxh, device_config);
     int64_t const store_idx = t;
     if (storage_bf16_h) {
       __nv_bfloat16 *const dey_store_t =
@@ -2048,8 +2090,7 @@ extern "C" void FUNC(born_tangent_forward_with_storage)(
               (const __nv_bfloat16 *)curl_store +
                   store_idx * background_store_size,
               dey_store_t, dcurl_store_t, ay, ayh, ax, axh, by, byh, bx, bxh,
-              ky, kyh, kx, kxh,
-              background_n_shots_h);
+              ky, kyh, kx, kxh, background_n_shots_h, device_config);
     } else {
       TIDE_DTYPE *const dey_store_t =
           dey_store != nullptr
@@ -2067,19 +2108,20 @@ extern "C" void FUNC(born_tangent_forward_with_storage)(
               (const TIDE_DTYPE *)curl_store +
                   store_idx * background_store_size,
               dey_store_t, dcurl_store_t, ay, ayh, ax, axh, by, byh, bx, bxh,
-              ky, kyh, kx, kxh,
-              background_n_shots_h);
+              ky, kyh, kx, kxh, background_n_shots_h, device_config);
     }
     if (n_sources_per_shot_h > 0) {
       add_sources_ey<<<launch_cfg.dimGridSources, launch_cfg.dimBlockSources, 0,
                        stream_compute>>>(
-          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i);
+          dey, df + t * n_shots_h * n_sources_per_shot_h, sources_i,
+          device_config);
     }
     if (n_receivers_per_shot_h > 0) {
       record_receivers_ey<<<launch_cfg.dimGridReceivers,
                             launch_cfg.dimBlockReceivers, 0,
                             stream_compute>>>(
-          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i);
+          r + t * n_shots_h * n_receivers_per_shot_h, dey, receivers_i,
+          device_config);
     }
   }
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
@@ -2125,23 +2167,16 @@ extern "C" void FUNC(born_backward)(
   (void)work_z;
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
   size_t const bytes_per_step_store =
       (size_t)shot_bytes_uncomp_h * (size_t)n_shots_h;
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
-  bool const use_storage_pipeline =
-      (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) &&
-      (ca_requires_grad || cb_requires_grad) && stream_storage != nullptr &&
-      stream_storage != stream_compute;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
@@ -2163,179 +2198,61 @@ extern "C" void FUNC(born_backward)(
         __FILE__, __LINE__);
   }
 
-  void *async_disk_ey = nullptr;
-  void *async_disk_curl = nullptr;
-  if (storage_mode_h == STORAGE_DISK) {
-    if (ca_requires_grad)
-      async_disk_ey =
-          storage_async_disk_open(ey_filenames[0], false, NUM_BUFFERS);
-    if (cb_requires_grad)
-      async_disk_curl =
-          storage_async_disk_open(curl_filenames[0], false, NUM_BUFFERS);
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(compute_done_events.events[i], stream_compute),
-          __FILE__, __LINE__);
-    }
-  }
-
-  int64_t const first_store_idx = start_t / step_ratio_h - 1;
-  int64_t const last_store_idx = (start_t - nt) / step_ratio_h;
-  if (storage_mode_h == STORAGE_DISK) {
-    int64_t const prefetch_count = tide_min<int64_t>(NUM_BUFFERS, nt / step_ratio_h);
-    for (int64_t i = 0; i < prefetch_count; ++i) {
-      int64_t const store_idx = first_store_idx - i;
-      int const slot = (int)(store_idx % NUM_BUFFERS);
-      size_t const store3_offset = host_storage_offset_bytes(
-          store_idx, storage_mode_h, bytes_per_step_store);
-      if (ca_requires_grad) {
-        storage_async_disk_enqueue_read(
-            async_disk_ey, slot, (uint8_t *)ey_store_3 + store3_offset,
-            bytes_per_step_store,
-            store_idx * (int64_t)bytes_per_step_store, nullptr);
-      }
-      if (cb_requires_grad) {
-        storage_async_disk_enqueue_read(
-            async_disk_curl, slot, (uint8_t *)curl_store_3 + store3_offset,
-            bytes_per_step_store,
-            store_idx * (int64_t)bytes_per_step_store, nullptr);
-      }
-    }
-  }
 
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    cudaStream_t load_stream = stream_compute;
 
     int64_t const store_idx = t / step_ratio_h;
     bool const do_grad = (t % step_ratio_h) == 0;
     bool const grad_ey = do_grad && ca_requires_grad;
     bool const grad_curl = do_grad && cb_requires_grad;
     bool const want_load = grad_ey || grad_curl;
-    if (want_load) {
-      slot = (int)(store_idx % NUM_BUFFERS);
-      if (use_storage_pipeline) {
-        slot_storage_done = storage_done_events.events[slot];
-        slot_compute_done = compute_done_events.events[slot];
-      }
-    }
 
-    size_t const store1_offset = ring_storage_offset_bytes(
-        store_idx, storage_mode_h, bytes_per_step_store);
-    size_t const store3_offset = host_storage_offset_bytes(
-        store_idx, storage_mode_h, bytes_per_step_store);
+    size_t const store1_offset =
+        storage_offset_bytes(store_idx, bytes_per_step_store);
 
     void *__restrict const ey_store_1_t = (uint8_t *)ey_store_1 + store1_offset;
-    void *__restrict const ey_store_3_t = (uint8_t *)ey_store_3 + store3_offset;
     void *__restrict const curl_store_1_t =
         (uint8_t *)curl_store_1 + store1_offset;
-    void *__restrict const curl_store_3_t =
-        (uint8_t *)curl_store_3 + store3_offset;
 
-    if (storage_mode_h == STORAGE_CPU && want_load) {
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      if (grad_ey) {
-        storage_copy_snapshot_h2d((void *)ey_store_1_t, (void *)ey_store_3_t,
-                                  (size_t)shot_bytes_uncomp_h,
-                                  (size_t)n_shots_h, load_stream);
-      }
-      if (grad_curl) {
-        storage_copy_snapshot_h2d((void *)curl_store_1_t,
-                                  (void *)curl_store_3_t,
-                                  (size_t)shot_bytes_uncomp_h,
-                                  (size_t)n_shots_h, load_stream);
-      }
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, stream_storage), __FILE__,
-            __LINE__);
-      }
-    } else if (storage_mode_h == STORAGE_DISK) {
-      if (want_load && use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      if (grad_ey) {
-        storage_async_disk_wait_slot(async_disk_ey, slot);
-        tide::cuda_check_or_abort(
-            cudaMemcpyAsync((void *)ey_store_1_t, (void *)ey_store_3_t,
-                            bytes_per_step_store, cudaMemcpyHostToDevice,
-                            load_stream),
-            __FILE__, __LINE__);
-      }
-      if (grad_curl) {
-        storage_async_disk_wait_slot(async_disk_curl, slot);
-        tide::cuda_check_or_abort(
-            cudaMemcpyAsync((void *)curl_store_1_t, (void *)curl_store_3_t,
-                            bytes_per_step_store, cudaMemcpyHostToDevice,
-                            load_stream),
-            __FILE__, __LINE__);
-      }
-      if (want_load && use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, load_stream), __FILE__,
-            __LINE__);
-      }
-    }
 
     forward_kernel_h<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         cq, lambda_ey, lambda_hx, lambda_hz, m_lambda_ey_x, m_lambda_ey_z, ay,
-        ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh);
+        ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, device_config);
     forward_kernel_e<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
                        stream_compute>>>(
         ca, cb, lambda_hx, lambda_hz, lambda_ey, m_lambda_hx_z,
-        m_lambda_hz_x, ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh);
+        m_lambda_hz_x, ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh,
+        device_config);
 
     if (n_receivers_per_shot_h > 0) {
       add_adjoint_sources_ey<<<launch_cfg.dimGridReceivers,
                                launch_cfg.dimBlockReceivers, 0,
                                stream_compute>>>(
           lambda_ey, grad_r + t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+          receivers_i, device_config);
     }
     if (n_sources_per_shot_h > 0) {
       record_adjoint_at_sources<<<launch_cfg.dimGridSources,
                                   launch_cfg.dimBlockSources, 0,
                                   stream_compute>>>(
-          grad_f + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i);
+          grad_f + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i,
+          device_config);
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaStreamWaitEvent(stream_compute, slot_storage_done, 0), __FILE__,
-          __LINE__);
-    }
 
     if (grad_ey || grad_curl) {
       if (storage_bf16_h) {
         launch_coeff_grad_kernel<__nv_bfloat16>(
-            launch_cfg, stream_compute, lambda_ey,
+            launch_cfg, stream_compute, device_config, lambda_ey,
             grad_ey ? (__nv_bfloat16 const *)ey_store_1_t : nullptr,
             grad_curl ? (__nv_bfloat16 const *)curl_store_1_t : nullptr,
             grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, step_ratio_h,
             n_shots_h);
       } else {
         launch_coeff_grad_kernel<TIDE_DTYPE>(
-            launch_cfg, stream_compute, lambda_ey,
+            launch_cfg, stream_compute, device_config, lambda_ey,
             grad_ey ? (TIDE_DTYPE const *)ey_store_1_t : nullptr,
             grad_curl ? (TIDE_DTYPE const *)curl_store_1_t : nullptr,
             grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, step_ratio_h,
@@ -2343,48 +2260,9 @@ extern "C" void FUNC(born_backward)(
       }
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-          __LINE__);
-    }
 
-    if (want_load && storage_mode_h == STORAGE_DISK) {
-      int64_t const future_store_idx = store_idx - NUM_BUFFERS;
-      if (future_store_idx >= last_store_idx) {
-        size_t const future_store3_offset = host_storage_offset_bytes(
-            future_store_idx, storage_mode_h, bytes_per_step_store);
-        int64_t const future_file_offset =
-            future_store_idx * (int64_t)bytes_per_step_store;
-        if (grad_ey) {
-          cudaEvent_t ready_event = nullptr;
-          tide::cuda_check_or_abort(
-              cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-              __FILE__, __LINE__);
-          tide::cuda_check_or_abort(
-              cudaEventRecord(ready_event, load_stream), __FILE__, __LINE__);
-          storage_async_disk_enqueue_read(
-              async_disk_ey, slot, (uint8_t *)ey_store_3 + future_store3_offset,
-              bytes_per_step_store, future_file_offset, ready_event);
-        }
-        if (grad_curl) {
-          cudaEvent_t ready_event = nullptr;
-          tide::cuda_check_or_abort(
-              cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-              __FILE__, __LINE__);
-          tide::cuda_check_or_abort(
-              cudaEventRecord(ready_event, load_stream), __FILE__, __LINE__);
-          storage_async_disk_enqueue_read(
-              async_disk_curl, slot,
-              (uint8_t *)curl_store_3 + future_store3_offset,
-              bytes_per_step_store, future_file_offset, ready_event);
-        }
-      }
-    }
   }
 
-  storage_async_disk_close(async_disk_ey);
-  storage_async_disk_close(async_disk_curl);
 
   dim3 dimBlock_combine(32, 32, 1);
   dim3 dimGrid_combine(
@@ -2393,19 +2271,19 @@ extern "C" void FUNC(born_backward)(
   if (ca_requires_grad) {
     if (!ca_batched_h) {
       combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-          grad_ca, grad_ca_shot);
+          grad_ca, grad_ca_shot, device_config);
     } else {
       add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-          grad_ca, grad_ca_shot);
+          grad_ca, grad_ca_shot, device_config);
     }
   }
   if (cb_requires_grad) {
     if (!cb_batched_h) {
       combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-          grad_cb, grad_cb_shot);
+          grad_cb, grad_cb_shot, device_config);
     } else {
       add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-          grad_cb, grad_cb_shot);
+          grad_cb, grad_cb_shot, device_config);
     }
   }
 
@@ -2444,7 +2322,8 @@ extern "C" void FUNC(background_vjp_reuse)(
     int64_t const shot_bytes_uncomp_h,
     int64_t const background_n_shots_h,
     bool const ca_requires_grad, bool const cb_requires_grad,
-    bool const ca_batched_h, bool const cb_batched_h, bool const cq_batched_h,
+    bool const physical_snapshots, bool const ca_batched_h,
+    bool const cb_batched_h, bool const cq_batched_h,
     int64_t const start_t, int64_t const pml_y0_h, int64_t const pml_x0_h,
     int64_t const pml_y1_h, int64_t const pml_x1_h, int64_t const n_threads,
     int64_t const device, void *const compute_stream_handle,
@@ -2455,8 +2334,6 @@ extern "C" void FUNC(background_vjp_reuse)(
   (void)n_threads;
   cudaStream_t const stream_compute =
       resolve_cuda_stream(compute_stream_handle);
-  cudaStream_t const stream_storage =
-      resolve_cuda_stream(storage_stream_handle);
 
   int64_t const shot_numel_h = ny_h * nx_h;
   if (background_n_shots_h <= 0 || n_shots_h % background_n_shots_h != 0) {
@@ -2469,15 +2346,10 @@ extern "C" void FUNC(background_vjp_reuse)(
       (size_t)shot_bytes_uncomp_h * (size_t)background_n_shots_h;
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
-  bool const use_storage_pipeline =
-      (storage_mode_h == STORAGE_CPU || storage_mode_h == STORAGE_DISK) &&
-      (ca_requires_grad || cb_requires_grad) && stream_storage != nullptr &&
-      stream_storage != stream_compute;
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
@@ -2497,144 +2369,29 @@ extern "C" void FUNC(background_vjp_reuse)(
                       stream_compute),
       __FILE__, __LINE__);
 
-  void *async_disk_ey = nullptr;
-  void *async_disk_curl = nullptr;
-  if (storage_mode_h == STORAGE_DISK) {
-    if (ca_requires_grad)
-      async_disk_ey =
-          storage_async_disk_open(ey_filenames[0], false, NUM_BUFFERS);
-    if (cb_requires_grad)
-      async_disk_curl =
-          storage_async_disk_open(curl_filenames[0], false, NUM_BUFFERS);
-  }
 
-  ScopedEventArray storage_done_events;
-  ScopedEventArray compute_done_events;
-  if (use_storage_pipeline) {
-    for (int i = 0; i < NUM_BUFFERS; ++i) {
-      tide::cuda_check_or_abort(cudaEventCreate(&storage_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(cudaEventCreate(&compute_done_events.events[i]),
-                                __FILE__, __LINE__);
-      tide::cuda_check_or_abort(
-          cudaEventRecord(compute_done_events.events[i], stream_compute),
-          __FILE__, __LINE__);
-    }
-  }
-
-  int64_t const first_store_idx = start_t / step_ratio_h - 1;
-  int64_t const last_store_idx = (start_t - nt) / step_ratio_h;
-  if (storage_mode_h == STORAGE_DISK) {
-    int64_t const prefetch_count = tide_min<int64_t>(NUM_BUFFERS, nt / step_ratio_h);
-    for (int64_t i = 0; i < prefetch_count; ++i) {
-      int64_t const store_idx = first_store_idx - i;
-      int const slot = (int)(store_idx % NUM_BUFFERS);
-      size_t const store3_offset = host_storage_offset_bytes(
-          store_idx, storage_mode_h, bytes_per_step_store);
-      if (ca_requires_grad) {
-        storage_async_disk_enqueue_read(
-            async_disk_ey, slot, (uint8_t *)ey_store_3 + store3_offset,
-            bytes_per_step_store,
-            store_idx * (int64_t)bytes_per_step_store, nullptr);
-      }
-      if (cb_requires_grad) {
-        storage_async_disk_enqueue_read(
-            async_disk_curl, slot, (uint8_t *)curl_store_3 + store3_offset,
-            bytes_per_step_store,
-            store_idx * (int64_t)bytes_per_step_store, nullptr);
-      }
-    }
-  }
 
   // Time reversed loop
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
-    int slot = 0;
-    cudaEvent_t slot_storage_done = nullptr;
-    cudaEvent_t slot_compute_done = nullptr;
-    cudaStream_t load_stream = stream_compute;
 
     int64_t const store_idx = t / step_ratio_h;
     bool const do_grad = (t % step_ratio_h) == 0;
     bool const grad_ey = do_grad && ca_requires_grad;
     bool const grad_curl = do_grad && cb_requires_grad;
     bool const want_load = grad_ey || grad_curl;
-    if (want_load) {
-      slot = (int)(store_idx % NUM_BUFFERS);
-      if (use_storage_pipeline) {
-        slot_storage_done = storage_done_events.events[slot];
-        slot_compute_done = compute_done_events.events[slot];
-      }
-    }
 
-    size_t const store1_offset = ring_storage_offset_bytes(
-        store_idx, storage_mode_h, bytes_per_step_store);
-    size_t const store3_offset = host_storage_offset_bytes(
-        store_idx, storage_mode_h, bytes_per_step_store);
+    size_t const store1_offset =
+        storage_offset_bytes(store_idx, bytes_per_step_store);
 
     void *__restrict const ey_store_1_t = (uint8_t *)ey_store_1 + store1_offset;
-    void *__restrict const ey_store_3_t = (uint8_t *)ey_store_3 + store3_offset;
 
     void *__restrict const curl_store_1_t =
         (uint8_t *)curl_store_1 + store1_offset;
-    void *__restrict const curl_store_3_t =
-        (uint8_t *)curl_store_3 + store3_offset;
 
-    if (storage_mode_h == STORAGE_CPU && want_load) {
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      if (grad_ey) {
-        storage_copy_snapshot_h2d((void *)ey_store_1_t, (void *)ey_store_3_t,
-                                  (size_t)shot_bytes_uncomp_h,
-                                  (size_t)n_shots_h, load_stream);
-      }
-      if (grad_curl) {
-        storage_copy_snapshot_h2d((void *)curl_store_1_t,
-                                  (void *)curl_store_3_t,
-                                  (size_t)shot_bytes_uncomp_h,
-                                  (size_t)n_shots_h, load_stream);
-      }
-      if (use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, stream_storage), __FILE__,
-            __LINE__);
-      }
-    } else if (storage_mode_h == STORAGE_DISK) {
-      if (want_load && use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaStreamWaitEvent(stream_storage, slot_compute_done, 0),
-            __FILE__, __LINE__);
-        load_stream = stream_storage;
-      }
-      if (grad_ey) {
-        storage_async_disk_wait_slot(async_disk_ey, slot);
-        tide::cuda_check_or_abort(
-            cudaMemcpyAsync((void *)ey_store_1_t, (void *)ey_store_3_t,
-                            bytes_per_step_store, cudaMemcpyHostToDevice,
-                            load_stream),
-            __FILE__, __LINE__);
-      }
-      if (grad_curl) {
-        storage_async_disk_wait_slot(async_disk_curl, slot);
-        tide::cuda_check_or_abort(
-            cudaMemcpyAsync((void *)curl_store_1_t, (void *)curl_store_3_t,
-                            bytes_per_step_store, cudaMemcpyHostToDevice,
-                            load_stream),
-            __FILE__, __LINE__);
-      }
-      if (want_load && use_storage_pipeline) {
-        tide::cuda_check_or_abort(
-            cudaEventRecord(slot_storage_done, load_stream), __FILE__,
-            __LINE__);
-      }
-    }
 
     launch_backward_step_fused(
-        launch_cfg, stream_compute, ca, cb, cq, lambda_ey, lambda_hx,
-        lambda_hz, current_m_ey_x, current_m_ey_z, current_m_hx_z,
+        launch_cfg, stream_compute, device_config, ca, cb, cq, lambda_ey,
+        lambda_hx, lambda_hz, current_m_ey_x, current_m_ey_z, current_m_hx_z,
         current_m_hz_x, next_m_ey_x, next_m_ey_z, next_m_hx_z, next_m_hz_x,
         ay, by, ayh, byh, ax, bx, axh, bxh, ky, kyh, kx, kxh);
 
@@ -2643,86 +2400,62 @@ extern "C" void FUNC(background_vjp_reuse)(
                                launch_cfg.dimBlockReceivers, 0,
                                stream_compute>>>(
           lambda_ey, grad_r + t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+          receivers_i, device_config);
     }
 
     if (n_sources_per_shot_h > 0) {
       record_adjoint_at_sources<<<launch_cfg.dimGridSources,
                                   launch_cfg.dimBlockSources, 0,
                                   stream_compute>>>(
-          grad_f + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i);
+          grad_f + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i,
+          device_config);
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaStreamWaitEvent(stream_compute, slot_storage_done, 0), __FILE__,
-          __LINE__);
-    }
 
     if (grad_ey || grad_curl) {
+      bool const map_store_shots = background_n_shots_h != n_shots_h;
       if (storage_bf16_h) {
-        launch_coeff_grad_kernel<__nv_bfloat16>(
-            launch_cfg, stream_compute, lambda_ey,
-            grad_ey ? (__nv_bfloat16 const *)ey_store_1_t : nullptr,
-            grad_curl ? (__nv_bfloat16 const *)curl_store_1_t : nullptr,
-            grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, step_ratio_h,
-            background_n_shots_h, background_n_shots_h != n_shots_h);
+        if (physical_snapshots) {
+          launch_physical_grad_kernel<__nv_bfloat16>(
+              launch_cfg, stream_compute, device_config, lambda_ey,
+              grad_ey ? (__nv_bfloat16 const *)ey_store_1_t : nullptr,
+              grad_curl ? (__nv_bfloat16 const *)curl_store_1_t : nullptr, cb,
+              grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, cb_batched_h,
+              (TIDE_DTYPE)dt_h, step_ratio_h, background_n_shots_h,
+              map_store_shots);
+        } else {
+          launch_coeff_grad_kernel<__nv_bfloat16>(
+              launch_cfg, stream_compute, device_config, lambda_ey,
+              grad_ey ? (__nv_bfloat16 const *)ey_store_1_t : nullptr,
+              grad_curl ? (__nv_bfloat16 const *)curl_store_1_t : nullptr,
+              grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, step_ratio_h,
+              background_n_shots_h, map_store_shots);
+        }
+      } else if (physical_snapshots) {
+        launch_physical_grad_kernel<TIDE_DTYPE>(
+            launch_cfg, stream_compute, device_config, lambda_ey,
+            grad_ey ? (TIDE_DTYPE const *)ey_store_1_t : nullptr,
+            grad_curl ? (TIDE_DTYPE const *)curl_store_1_t : nullptr, cb,
+            grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, cb_batched_h,
+            (TIDE_DTYPE)dt_h, step_ratio_h, background_n_shots_h,
+            map_store_shots);
       } else {
         launch_coeff_grad_kernel<TIDE_DTYPE>(
-            launch_cfg, stream_compute, lambda_ey,
+            launch_cfg, stream_compute, device_config, lambda_ey,
             grad_ey ? (TIDE_DTYPE const *)ey_store_1_t : nullptr,
             grad_curl ? (TIDE_DTYPE const *)curl_store_1_t : nullptr,
             grad_ca_shot, grad_cb_shot, grad_ey, grad_curl, step_ratio_h,
-            background_n_shots_h, background_n_shots_h != n_shots_h);
+            background_n_shots_h, map_store_shots);
       }
     }
 
-    if (want_load && use_storage_pipeline) {
-      tide::cuda_check_or_abort(
-          cudaEventRecord(slot_compute_done, stream_compute), __FILE__,
-          __LINE__);
-    }
 
-    if (want_load && storage_mode_h == STORAGE_DISK) {
-      int64_t const future_store_idx = store_idx - NUM_BUFFERS;
-      if (future_store_idx >= last_store_idx) {
-        size_t const future_store3_offset = host_storage_offset_bytes(
-            future_store_idx, storage_mode_h, bytes_per_step_store);
-        int64_t const future_file_offset =
-            future_store_idx * (int64_t)bytes_per_step_store;
-        if (grad_ey) {
-          cudaEvent_t ready_event = nullptr;
-          tide::cuda_check_or_abort(
-              cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-              __FILE__, __LINE__);
-          tide::cuda_check_or_abort(
-              cudaEventRecord(ready_event, load_stream), __FILE__, __LINE__);
-          storage_async_disk_enqueue_read(
-              async_disk_ey, slot, (uint8_t *)ey_store_3 + future_store3_offset,
-              bytes_per_step_store, future_file_offset, ready_event);
-        }
-        if (grad_curl) {
-          cudaEvent_t ready_event = nullptr;
-          tide::cuda_check_or_abort(
-              cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming),
-              __FILE__, __LINE__);
-          tide::cuda_check_or_abort(
-              cudaEventRecord(ready_event, load_stream), __FILE__, __LINE__);
-          storage_async_disk_enqueue_read(
-              async_disk_curl, slot,
-              (uint8_t *)curl_store_3 + future_store3_offset,
-              bytes_per_step_store, future_file_offset, ready_event);
-        }
-      }
-    }
 
   }
   copy_adjoint_memory_if_needed(
       stream_compute, adjoint_state_bytes, m_lambda_ey_x, m_lambda_ey_z,
       m_lambda_hx_z, m_lambda_hz_x, current_m_ey_x, current_m_ey_z,
       current_m_hx_z, current_m_hz_x);
-  storage_async_disk_close(async_disk_ey);
-  storage_async_disk_close(async_disk_curl);
 
   // Combine per-shot gradients (only if not batched - batched case keeps
   // per-shot grads)
@@ -2734,19 +2467,19 @@ extern "C" void FUNC(background_vjp_reuse)(
   if (ca_requires_grad) {
     if (!ca_batched_h) {
       combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-          grad_ca, grad_ca_shot);
+          grad_ca, grad_ca_shot, device_config);
     } else {
       add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-          grad_ca, grad_ca_shot);
+          grad_ca, grad_ca_shot, device_config);
     }
   }
   if (cb_requires_grad) {
     if (!cb_batched_h) {
       combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-          grad_cb, grad_cb_shot);
+          grad_cb, grad_cb_shot, device_config);
     } else {
       add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-          grad_cb, grad_cb_shot);
+          grad_cb, grad_cb_shot, device_config);
     }
   }
 
@@ -2782,8 +2515,9 @@ extern "C" void FUNC(backward)(
     int64_t const n_receivers_per_shot_h, int64_t const step_ratio_h,
     int64_t const storage_mode_h, int64_t const storage_format_h,
     int64_t const shot_bytes_uncomp_h, bool const ca_requires_grad,
-    bool const cb_requires_grad, bool const ca_batched_h,
-    bool const cb_batched_h, bool const cq_batched_h, int64_t const start_t,
+    bool const cb_requires_grad, bool const physical_snapshots,
+    bool const ca_batched_h, bool const cb_batched_h, bool const cq_batched_h,
+    int64_t const start_t,
     int64_t const pml_y0_h, int64_t const pml_x0_h,
     int64_t const pml_y1_h, int64_t const pml_x1_h, int64_t const n_threads,
     int64_t const device, void *const compute_stream_handle,
@@ -2797,7 +2531,8 @@ extern "C" void FUNC(backward)(
       ky, kyh, kx, kxh, sources_i, receivers_i, rdy_h, rdx_h, dt_h, nt,
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h,
       step_ratio_h, storage_mode_h, storage_format_h, shot_bytes_uncomp_h,
-      n_shots_h, ca_requires_grad, cb_requires_grad, ca_batched_h, cb_batched_h,
+      n_shots_h, ca_requires_grad, cb_requires_grad, physical_snapshots,
+      ca_batched_h, cb_batched_h,
       cq_batched_h, start_t, pml_y0_h, pml_x0_h, pml_y1_h, pml_x1_h,
       n_threads, device, compute_stream_handle, storage_stream_handle);
 }
@@ -2899,11 +2634,10 @@ extern "C" void FUNC(born_backward_bggrad)(
   bool const storage_bf16_h =
       (!kFieldIsHalf) && (storage_format_h == STORAGE_FORMAT_BF16);
 
-  static DeviceConstantCache2D constant_cache{};
-  sync_device_constants_if_needed(
-      constant_cache, rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
+  TMDeviceConfig const device_config = make_tm_device_config(
+      rdy_h, rdx_h, n_shots_h, ny_h, nx_h, shot_numel_h,
       n_sources_per_shot_h, n_receivers_per_shot_h, pml_y0_h, pml_x0_h,
-      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h, device);
+      pml_y1_h, pml_x1_h, ca_batched_h, cb_batched_h, cq_batched_h);
 
   TMForwardLaunchConfig const launch_cfg = make_tm_forward_launch_config(
       n_shots_h, ny_h, nx_h, n_sources_per_shot_h, n_receivers_per_shot_h);
@@ -3018,47 +2752,18 @@ extern "C" void FUNC(born_backward_bggrad)(
             store_idx * background_store_size;
         load_adjoint_snapshot_kernel<__nv_bfloat16>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                lambda_store_t, lambda_ey, background_n_shots_h);
+                lambda_store_t, lambda_ey, background_n_shots_h,
+                device_config);
       } else {
         TIDE_DTYPE const *const lambda_store_t =
             (TIDE_DTYPE const *)lambda_store +
             store_idx * background_store_size;
         load_adjoint_snapshot_kernel<TIDE_DTYPE>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                lambda_store_t, lambda_ey, background_n_shots_h);
+                lambda_store_t, lambda_ey, background_n_shots_h,
+                device_config);
       }
-      launch_backward_step_fused(
-          launch_cfg, stream_compute, ca, cb, cq, eta_ey, eta_hx, eta_hz,
-          current_eta_m_ey_x, current_eta_m_ey_z, current_eta_m_hx_z,
-          current_eta_m_hz_x, next_eta_m_ey_x, next_eta_m_ey_z,
-          next_eta_m_hx_z, next_eta_m_hz_x, ay, by, ayh, byh, ax, bx, axh,
-          bxh, ky, kyh, kx, kxh);
-    } else {
-      backward_kernel_e_adj_fused_dual<<<launch_cfg.dimGrid,
-                                          launch_cfg.dimBlock, 0,
-                                          stream_compute>>>(
-          cb, lambda_ey, lambda_hx, lambda_hz, current_m_hx_z,
-          current_m_hz_x, next_m_hx_z, next_m_hz_x, eta_ey, eta_hx, eta_hz,
-          current_eta_m_hx_z, current_eta_m_hz_x, next_eta_m_hx_z,
-          next_eta_m_hz_x, ay, by, ax, bx, ky, kx);
-      swap_adjoint_memory(current_m_hx_z, next_m_hx_z);
-      swap_adjoint_memory(current_m_hz_x, next_m_hz_x);
-      swap_adjoint_memory(current_eta_m_hx_z, next_eta_m_hx_z);
-      swap_adjoint_memory(current_eta_m_hz_x, next_eta_m_hz_x);
-      backward_kernel_h_adj_fused_dual<<<launch_cfg.dimGrid,
-                                          launch_cfg.dimBlock, 0,
-                                          stream_compute>>>(
-          ca, cq, lambda_hx, lambda_hz, lambda_ey, current_m_ey_x,
-          current_m_ey_z, next_m_ey_x, next_m_ey_z, eta_hx, eta_hz, eta_ey,
-          current_eta_m_ey_x, current_eta_m_ey_z, next_eta_m_ey_x,
-          next_eta_m_ey_z, ayh, byh, axh, bxh, kyh, kxh);
-      swap_adjoint_memory(current_m_ey_x, next_m_ey_x);
-      swap_adjoint_memory(current_m_ey_z, next_m_ey_z);
-      swap_adjoint_memory(current_eta_m_ey_x, next_eta_m_ey_x);
-      swap_adjoint_memory(current_eta_m_ey_z, next_eta_m_ey_z);
     }
-    add_inplace_and_zero<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
-                           stream_compute>>>(eta_ey, eta_source_old);
 
     if (n_receivers_per_shot_h > 0) {
       if (!reuse_background_adjoint) {
@@ -3066,7 +2771,7 @@ extern "C" void FUNC(born_backward_bggrad)(
                                  launch_cfg.dimBlockReceivers, 0,
                                  stream_compute>>>(
             lambda_ey, grad_r + t * n_shots_h * n_receivers_per_shot_h,
-            receivers_i);
+            receivers_i, device_config);
       }
       add_adjoint_sources_ey<<<launch_cfg.dimGridReceivers,
                                launch_cfg.dimBlockReceivers, 0,
@@ -3074,7 +2779,7 @@ extern "C" void FUNC(born_backward_bggrad)(
           eta_ey,
           grad_background_r +
               t * n_shots_h * n_receivers_per_shot_h,
-          receivers_i);
+          receivers_i, device_config);
     }
     if (capture_background_adjoint && do_grad) {
       if (storage_bf16_h) {
@@ -3083,15 +2788,39 @@ extern "C" void FUNC(born_backward_bggrad)(
             store_idx * background_store_size;
         store_adjoint_snapshot_kernel<__nv_bfloat16>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                lambda_ey, lambda_store_t);
+                lambda_ey, lambda_store_t, device_config);
       } else {
         TIDE_DTYPE *const lambda_store_t =
             (TIDE_DTYPE *)lambda_store +
             store_idx * background_store_size;
         store_adjoint_snapshot_kernel<TIDE_DTYPE>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                lambda_ey, lambda_store_t);
+                lambda_ey, lambda_store_t, device_config);
       }
+    }
+    // Receiver adjoints and snapshots refer to E(t+1). Reverse E(t) first,
+    // inject the Born coupling into H(t+1/2) and its CPML memories, then
+    // reverse H(t). Neither E transpose changes the E adjoint itself.
+    if (reuse_background_adjoint) {
+      backward_kernel_e_adj_fused<<<launch_cfg.dimGrid, launch_cfg.dimBlock,
+                                    0, stream_compute>>>(
+          cb, eta_ey, eta_hx, eta_hz, current_eta_m_hx_z,
+          current_eta_m_hz_x, next_eta_m_hx_z, next_eta_m_hz_x,
+          ay, by, ax, bx, ky, kx, device_config);
+      swap_adjoint_memory(current_eta_m_hx_z, next_eta_m_hx_z);
+      swap_adjoint_memory(current_eta_m_hz_x, next_eta_m_hz_x);
+    } else {
+      backward_kernel_e_adj_fused_dual<<<launch_cfg.dimGrid,
+                                          launch_cfg.dimBlock, 0,
+                                          stream_compute>>>(
+          cb, lambda_ey, lambda_hx, lambda_hz, current_m_hx_z,
+          current_m_hz_x, next_m_hx_z, next_m_hz_x, eta_ey, eta_hx, eta_hz,
+          current_eta_m_hx_z, current_eta_m_hz_x, next_eta_m_hx_z,
+          next_eta_m_hz_x, ay, by, ax, bx, ky, kx, device_config);
+      swap_adjoint_memory(current_m_hx_z, next_m_hx_z);
+      swap_adjoint_memory(current_m_hz_x, next_m_hz_x);
+      swap_adjoint_memory(current_eta_m_hx_z, next_eta_m_hx_z);
+      swap_adjoint_memory(current_eta_m_hz_x, next_eta_m_hz_x);
     }
     if (do_grad) {
       size_t const direct_store_offset =
@@ -3104,25 +2833,28 @@ extern "C" void FUNC(born_backward_bggrad)(
       if (storage_bf16_h) {
         born_background_prepare_direct_kernel<__nv_bfloat16>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                cb, cq, dca, dcb, lambda_ey,
+                dca, dcb, lambda_ey,
                 (__nv_bfloat16 const *)dey_store_t,
                 (__nv_bfloat16 const *)dcurl_store_t, grad_ca_shot,
-                grad_cb_shot, eta_source_old, work_eta_x, work_eta_z, ay, ayh,
-                ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, step_ratio_h);
+                grad_cb_shot, eta_source_old, work_eta_x, work_eta_z,
+                current_eta_m_hz_x, current_eta_m_hx_z, ay, ayh,
+                ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, step_ratio_h,
+                device_config);
       } else {
         born_background_prepare_direct_kernel<TIDE_DTYPE>
             <<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-                cb, cq, dca, dcb, lambda_ey,
+                dca, dcb, lambda_ey,
                 (TIDE_DTYPE const *)dey_store_t,
                 (TIDE_DTYPE const *)dcurl_store_t, grad_ca_shot, grad_cb_shot,
-                eta_source_old, work_eta_x, work_eta_z, ay, ayh, ax, axh, by,
-                byh, bx, bxh, ky, kyh, kx, kxh, step_ratio_h);
+                eta_source_old, work_eta_x, work_eta_z,
+                current_eta_m_hz_x, current_eta_m_hx_z, ay, ayh, ax, axh, by,
+                byh, bx, bxh, ky, kyh, kx, kxh, step_ratio_h, device_config);
       }
       born_backward_apply_e_to_h_kernel<<<launch_cfg.dimGrid,
                                           launch_cfg.dimBlock, 0,
                                           stream_compute>>>(
           work_eta_x, work_eta_z, eta_hx, eta_hz, ay, ayh, ax, axh, by, byh,
-          bx, bxh, ky, kyh, kx, kxh);
+          bx, bxh, ky, kyh, kx, kxh, device_config);
       if (storage_bf16_h) {
         __nv_bfloat16 const *const ey_store_t =
             (__nv_bfloat16 const *)ey_store_1 +
@@ -3131,7 +2863,8 @@ extern "C" void FUNC(born_backward_bggrad)(
             (__nv_bfloat16 const *)curl_store_1 +
             store_idx * background_store_size;
         launch_coeff_grad_kernel<__nv_bfloat16>(
-            launch_cfg, stream_compute, lambda_ey, ey_store_t, curl_store_t,
+            launch_cfg, stream_compute, device_config, lambda_ey, ey_store_t,
+            curl_store_t,
             grad_dca_shot, grad_dcb_shot, true, true, step_ratio_h,
             background_n_shots_h, background_n_shots_h != n_shots_h);
       } else {
@@ -3142,7 +2875,8 @@ extern "C" void FUNC(born_backward_bggrad)(
             (TIDE_DTYPE const *)curl_store_1 +
             store_idx * background_store_size;
         launch_coeff_grad_kernel<TIDE_DTYPE>(
-            launch_cfg, stream_compute, lambda_ey, ey_store_t, curl_store_t,
+            launch_cfg, stream_compute, device_config, lambda_ey, ey_store_t,
+            curl_store_t,
             grad_dca_shot, grad_dcb_shot, true, true, step_ratio_h,
             background_n_shots_h, background_n_shots_h != n_shots_h);
       }
@@ -3154,7 +2888,8 @@ extern "C" void FUNC(born_backward_bggrad)(
             (__nv_bfloat16 const *)curl_store_1 +
             store_idx * background_store_size;
         launch_coeff_grad_kernel<__nv_bfloat16>(
-            launch_cfg, stream_compute, eta_ey, ey_store_t, curl_store_t,
+            launch_cfg, stream_compute, device_config, eta_ey, ey_store_t,
+            curl_store_t,
             grad_ca_shot, grad_cb_shot, ca_requires_grad, cb_requires_grad,
             step_ratio_h, background_n_shots_h,
             background_n_shots_h != n_shots_h);
@@ -3166,7 +2901,8 @@ extern "C" void FUNC(born_backward_bggrad)(
             (TIDE_DTYPE const *)curl_store_1 +
             store_idx * background_store_size;
         launch_coeff_grad_kernel<TIDE_DTYPE>(
-            launch_cfg, stream_compute, eta_ey, ey_store_t, curl_store_t,
+            launch_cfg, stream_compute, device_config, eta_ey, ey_store_t,
+            curl_store_t,
             grad_ca_shot, grad_cb_shot, ca_requires_grad, cb_requires_grad,
             step_ratio_h, background_n_shots_h,
             background_n_shots_h != n_shots_h);
@@ -3177,12 +2913,38 @@ extern "C" void FUNC(born_backward_bggrad)(
       record_adjoint_at_sources<<<launch_cfg.dimGridSources,
                                   launch_cfg.dimBlockSources, 0,
                                   stream_compute>>>(
-          grad_df + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i);
+          grad_df + t * n_shots_h * n_sources_per_shot_h, lambda_ey, sources_i,
+          device_config);
       record_adjoint_at_sources<<<launch_cfg.dimGridSources,
                                   launch_cfg.dimBlockSources, 0,
                                   stream_compute>>>(
-          grad_f0 + t * n_shots_h * n_sources_per_shot_h, eta_ey, sources_i);
+          grad_f0 + t * n_shots_h * n_sources_per_shot_h, eta_ey, sources_i,
+          device_config);
     }
+    if (reuse_background_adjoint) {
+      backward_kernel_h_adj_fused<<<launch_cfg.dimGrid, launch_cfg.dimBlock,
+                                    0, stream_compute>>>(
+          ca, cq, eta_hx, eta_hz, eta_ey, current_eta_m_ey_x,
+          current_eta_m_ey_z, next_eta_m_ey_x, next_eta_m_ey_z,
+          ayh, byh, axh, bxh, kyh, kxh, device_config);
+      swap_adjoint_memory(current_eta_m_ey_x, next_eta_m_ey_x);
+      swap_adjoint_memory(current_eta_m_ey_z, next_eta_m_ey_z);
+    } else {
+      backward_kernel_h_adj_fused_dual<<<launch_cfg.dimGrid,
+                                          launch_cfg.dimBlock, 0,
+                                          stream_compute>>>(
+          ca, cq, lambda_hx, lambda_hz, lambda_ey, current_m_ey_x,
+          current_m_ey_z, next_m_ey_x, next_m_ey_z, eta_hx, eta_hz, eta_ey,
+          current_eta_m_ey_x, current_eta_m_ey_z, next_eta_m_ey_x,
+          next_eta_m_ey_z, ayh, byh, axh, bxh, kyh, kxh, device_config);
+      swap_adjoint_memory(current_m_ey_x, next_m_ey_x);
+      swap_adjoint_memory(current_m_ey_z, next_m_ey_z);
+      swap_adjoint_memory(current_eta_m_ey_x, next_eta_m_ey_x);
+      swap_adjoint_memory(current_eta_m_ey_z, next_eta_m_ey_z);
+    }
+    add_inplace_and_zero<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0,
+                           stream_compute>>>(eta_ey, eta_source_old,
+                                             device_config);
   }
 
   if (!reuse_background_adjoint) {
@@ -3197,30 +2959,35 @@ extern "C" void FUNC(born_backward_bggrad)(
       current_eta_m_hx_z, current_eta_m_hz_x);
   if (!ca_batched_h) {
     combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_ca, grad_ca_shot);
+        grad_ca, grad_ca_shot, device_config);
     combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_dca, grad_dca_shot);
+        grad_dca, grad_dca_shot, device_config);
   } else {
     add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-        grad_ca, grad_ca_shot);
+        grad_ca, grad_ca_shot, device_config);
     add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-        grad_dca, grad_dca_shot);
+        grad_dca, grad_dca_shot, device_config);
   }
   if (!cb_batched_h) {
     combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_cb, grad_cb_shot);
+        grad_cb, grad_cb_shot, device_config);
     combine_grad<<<dimGrid_combine, dimBlock_combine, 0, stream_compute>>>(
-        grad_dcb, grad_dcb_shot);
+        grad_dcb, grad_dcb_shot, device_config);
   } else {
     add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-        grad_cb, grad_cb_shot);
+        grad_cb, grad_cb_shot, device_config);
     add_inplace<<<launch_cfg.dimGrid, launch_cfg.dimBlock, 0, stream_compute>>>(
-        grad_dcb, grad_dcb_shot);
+        grad_dcb, grad_dcb_shot, device_config);
   }
 
   tide::cuda_check_or_abort(cudaPeekAtLastError(), __FILE__, __LINE__);
   tide::cuda_check_or_abort(cudaStreamSynchronize(stream_compute), __FILE__,
                             __LINE__);
 }
+
+#undef TM_BIND_DEVICE_GRID
+#undef TM_BIND_DEVICE_SHAPE
+
+#include "maxwell_tm_native_wrapper.inc"
 
 } // namespace FUNC(Inst)

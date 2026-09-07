@@ -46,6 +46,39 @@ represented in the plan and matrix before reaching a kernel. Unsupported
 combinations either select the declared reference fallback or raise a
 descriptive error.
 
+### Native execution boundary
+
+The native boundary is ABI v5 and is declared once in
+`tide/csrc/native/native_abi.h`. Python binds fixed, unmangled C entrypoints for
+plan creation and destruction, workspace queries, forward execution, and VJP
+execution. It does not discover per-kernel symbols or maintain a parallel
+`ctypes` signature registry.
+
+Each adapter builds an immutable `NativeExecutionPlan` for one dimension,
+operation, scalar type, device, stencil, shape, and time interval. Forward,
+JVP, VJP, second-VJP, material preprocessing, Born-material preprocessing,
+source preprocessing, and source VJP are operation values on this same plan
+contract. Preprocessing therefore uses the same fixed entrypoints rather than
+a separate family of exported function signatures.
+
+Tensor addresses cross the ABI in versioned, role-indexed descriptors:
+
+- `TideNativeBufferSet` contains operation inputs and outputs;
+- `TideNativeStorage` contains device-resident primal or tangent snapshots;
+- `TideNativeWorkspace` contains adapter-owned scratch allocations; and
+- `TideNativeWorkspaceRequirements` lets a plan declare each required scratch
+  slot and alignment before execution.
+
+Every descriptor carries its ABI version and structure size. Role enums in
+`native_abi.h` and `tide.native_execution` must change together; positional
+tuples and unversioned pointer lists are not valid extension points.
+
+CUDA solver configuration is immutable for an invocation. Each launch receives
+its dimensions, spacing, PML bounds, batching flags, and storage layout in a
+by-value configuration object. Native code must not place request-specific
+values in mutable device constant symbols. This keeps simultaneous executions
+with different plans isolated across CUDA streams.
+
 ## Dependency rules
 
 The following import directions are enforced by tests:
@@ -102,8 +135,16 @@ resource cleanup. Compilation success alone is not evidence of parity.
 ## State ownership
 
 Operators do not own trainable parameters. Linearized sessions may own cached
-primal graphs, device snapshots, host buffers, and temporary files. Workflow
-helpers own only indexing and composition. Optimizers own only algorithm state.
+primal graphs and device-resident snapshots used by JVP, VJP, and second-VJP
+actions. Native plans own only immutable compiled configuration and their
+native handles. Adapters own the tensors referenced by buffer, storage, and
+workspace descriptors for the full duration of an invocation.
 
-This ownership split prevents hidden model mutation and makes resource lifetime
-visible at the API boundary.
+Snapshot storage is device-only. Scratch storage is role-indexed, declared by
+the plan, and supplied by the adapter; it is not hidden process-global state.
+Workflow helpers own only indexing and composition. Optimizers own only
+algorithm state.
+
+This ownership split prevents hidden model mutation, makes resource lifetime
+visible at the adapter boundary, and permits independent native plans to run
+concurrently.

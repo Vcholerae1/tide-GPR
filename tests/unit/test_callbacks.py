@@ -4,6 +4,7 @@ import pytest
 import tide
 import torch
 from tide import backend_utils
+from tide.maxwell import maxwell3d_autograd
 from tide.callbacks import CallbackState
 
 # --- test_callbacks.py ---
@@ -55,6 +56,7 @@ def test_callback_state_views_for_3d():
 
     def cb(state: CallbackState):
         seen["calls"] += 1
+        assert set(state.model_names) == {"epsilon", "sigma", "mu"}
         ey_inner = state.get_wavefield("Ey", view="inner")
         ey_pml = state.get_wavefield("Ey", view="pml")
         ey_full = state.get_wavefield("Ey", view="full")
@@ -104,6 +106,7 @@ def test_callback_state_views_for_3d():
 )
 def test_native_3d_backward_callback_preserves_accumulated_gradients(
     device_type: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     if not backend_utils.is_backend_available():
         pytest.skip("native backend unavailable")
@@ -129,6 +132,15 @@ def test_native_3d_backward_callback_preserves_accumulated_gradients(
     )
     source_amplitude = wavelet.view(1, 1, nt).repeat(2, 1, 1)
     source_amplitude[1] *= 0.75
+    source_vjp_steps: dict[str, list[int]] = {"base": [], "callback": []}
+    phase = {"name": "base"}
+    source_vjp = maxwell3d_autograd.native_source_vjp
+
+    def recording_source_vjp(**kwargs):
+        source_vjp_steps[phase["name"]].append(int(kwargs["nt"]))
+        return source_vjp(**kwargs)
+
+    monkeypatch.setattr(maxwell3d_autograd, "native_source_vjp", recording_source_vjp)
 
     def _run(*, with_callback: bool) -> tuple[torch.Tensor, torch.Tensor]:
         eps = epsilon.clone().detach().requires_grad_(True)
@@ -136,10 +148,13 @@ def test_native_3d_backward_callback_preserves_accumulated_gradients(
         seen_steps: list[int] = []
 
         kwargs = {}
+        phase["name"] = "callback" if with_callback else "base"
         if with_callback:
 
             def backward_cb(state: CallbackState) -> None:
                 seen_steps.append(state.step)
+                assert set(state.model_names) == {"epsilon", "sigma", "mu"}
+                assert set(state.gradient_names) == {"epsilon", "sigma"}
 
             kwargs["backward_callback"] = backward_cb
             kwargs["callback_frequency"] = 2
@@ -173,4 +188,7 @@ def test_native_3d_backward_callback_preserves_accumulated_gradients(
     grad_eps_cb, grad_sig_cb = _run(with_callback=True)
 
     torch.testing.assert_close(grad_eps_cb, grad_eps_base, rtol=1e-5, atol=1e-6)
+    assert source_vjp_steps["base"] == [nt]
+    assert len(source_vjp_steps["callback"]) > 1
+    assert sum(source_vjp_steps["callback"]) == nt
     torch.testing.assert_close(grad_sig_cb, grad_sig_base, rtol=1e-5, atol=1e-6)

@@ -241,13 +241,51 @@ objective = tide.workflow.ReceiverObjective(
 ```
 
 `gradient(linearized)` applies the loss cotangent through the operator VJP.
-`hvp(linearized, direction, mode="gauss_newton")` computes the positive
-semi-definite Gauss-Newton approximation when the receiver loss supports the
-required second action. `mode="full"` adds the nonlinear second-VJP term.
+`hvp(linearized, direction, mode="gauss_newton")` computes the Gauss-Newton
+action `J.T @ loss'' @ J` (positive semi-definite for convex receiver losses).
+`mode="full"` adds the nonlinear second-VJP term. Scalar `hvp` defaults to full.
 
 The observed tensor must match the linearized primal receiver layout. The loss
 callable owns reduction and scaling, so changing a mean to a sum scales both
 gradient and Hessian products.
+
+For multiple directions, use the public batched objective API:
+
+```python
+directions = tide.EMDirection(epsilon=v_epsilon, sigma=v_sigma)
+with operator.linearize(model, targets=("epsilon", "sigma")) as linearized:
+    products = objective.hvp_batch(linearized, directions, block_size=4)
+```
+
+Each supplied direction has shape `(K, *model.epsilon.shape)`, with the model's
+dtype and device; `K` must be positive and identical for every supplied field.
+The returned `EMGradient` has the same leading direction axis for each selected
+linearization target, and `None` for non-target fields. Input directions need
+not be limited to output targets. `block_size` is a positive integer, defaults
+to four, and bounds native direction batches. Batched `hvp_batch` defaults to
+`mode="gauss_newton"`; `mode="full"` remains available through scalar composition.
+
+Native CUDA TM Gauss-Newton execution with a shared 2-D model, device storage,
+and gradient sampling interval zero or one caches one background forward and
+reuses its snapshots across blocks and repeated calls. It does not retain
+second-order scattered snapshots. Each custom loss sees the original receiver
+layout, separately for each direction, so shot coupling, filtering inside the
+loss, and mean reductions retain their scalar meaning.
+
+Other configurations use the structured scalar derivative path rather than
+discarding backend, fallback, storage, or experiment options. In particular,
+experiment-level frequency/time tapering, padding, and CFL time resampling use
+that path; filtering inside a receiver loss does not disable cached batching.
+Existing derivative
+restrictions still apply: TM permeability directions and dispersive TM tangent
+propagation are not implemented.
+
+Close the linearization (or use its context manager) to release cached
+snapshots. Model, source, acquisition, and operator configuration must remain
+fixed during its lifetime; changes require a new linearization. A cached
+objective's observed tensor must likewise remain unchanged. Switching to
+another observed tensor or loss releases the old objective cache. Loss
+callables should be pure, deterministic functions of their two tensor inputs.
 
 ## Scope
 

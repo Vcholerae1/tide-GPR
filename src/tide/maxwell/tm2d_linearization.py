@@ -26,6 +26,7 @@ def _tensor_fingerprint(tensor: torch.Tensor) -> tuple[Any, ...]:
         tuple(tensor.shape),
         tensor.dtype,
         tensor.device,
+        tensor.requires_grad,
     )
 
 
@@ -58,9 +59,12 @@ class TM2DLinearizationContext:
         model_gradient_sampling_interval: int = 1,
         linearize_source: bool = True,
         hessian_mode: Literal["full", "gauss_newton"] = "full",
-        python_backend: bool = False,
-        storage_mode: Literal["device", "cpu", "disk"] = "device",
+        python_backend: bool | str = False,
+        storage_mode: str = "device",
         storage_compression: bool | str | None = None,
+        storage_bytes_limit_device: int | None = None,
+        n_threads: int | None = None,
+        fallback: str = "reference",
     ) -> None:
         if epsilon.ndim != 2:
             raise ValueError("TM2DLinearizationContext requires a 2D model.")
@@ -78,6 +82,9 @@ class TM2DLinearizationContext:
             mu=mu,
             storage_mode=storage_mode,
             storage_compression=storage_compression or False,
+            storage_bytes_limit_device=storage_bytes_limit_device,
+            fallback=fallback,
+            n_threads=n_threads,
             model_gradient_sampling_interval=model_gradient_sampling_interval,
             hessian_mode=hessian_mode,
             gradient_targets=derive_gradient_targets(
@@ -106,6 +113,8 @@ class TM2DLinearizationContext:
         self.python_backend = execution.use_python
         self.storage_mode = storage_mode
         self.storage_compression = storage_compression
+        self.storage_bytes_limit_device = storage_bytes_limit_device
+        self.n_threads = n_threads
         plan = execution.plan
         self._plan = plan
         self._backend_decision = execution.decision
@@ -227,6 +236,8 @@ class TM2DLinearizationContext:
                 linearize_source=self.linearize_source,
                 storage_mode=self.storage_mode,
                 storage_compression=self.storage_compression,
+                storage_bytes_limit_device=self.storage_bytes_limit_device,
+                n_threads=self.n_threads,
                 background_cache=self._background_cache,
                 capture_background_cache=capture,
             )
@@ -237,6 +248,11 @@ class TM2DLinearizationContext:
             self.reused_directions += 1
             return result
 
+        if self.storage_bytes_limit_device is not None or self.n_threads is not None:
+            raise NotImplementedError(
+                "Uncached TM2D HVP does not support storage_bytes_limit_device "
+                "or n_threads; use the structured ReceiverObjective API."
+            )
         return maxwelltm_hvp(
             self.epsilon,
             self.sigma,
@@ -411,6 +427,8 @@ class TM2DLinearizationContext:
             linearize_source=self.linearize_source,
             storage_mode=self.storage_mode,
             storage_compression=self.storage_compression,
+            storage_bytes_limit_device=self.storage_bytes_limit_device,
+            n_threads=self.n_threads,
             background_cache=self._background_cache,
         )
         spatial_shape = self.epsilon.shape

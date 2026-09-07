@@ -9,7 +9,12 @@ import sys
 import tide
 import torch
 import torch.multiprocessing as mp
-from numerical_utils import cosine_similarity, relative_l2, require_native_backend
+from numerical_utils import (
+    cosine_similarity,
+    make_maxwell3d_example,
+    relative_l2,
+    require_native_backend,
+)
 from pathlib import Path
 
 # --- test_openmp_parallelism.py ---
@@ -40,6 +45,8 @@ def test_openmp_thread_counts_preserve_traces_and_gradients(tmp_path: Path) -> N
             text=True,
         )
         results[thread_count] = torch.load(output, weights_only=True)
+    assert results[1]["thread_count"] == 1
+    assert results[4]["thread_count"] == 4
 
     reference = results[1]
     actual = results[4]
@@ -48,6 +55,42 @@ def test_openmp_thread_counts_preserve_traces_and_gradients(tmp_path: Path) -> N
         assert relative_l2(actual[name], reference[name]) < 2.0e-6
         assert cosine_similarity(actual[name], reference[name]) > 0.999999
     assert float(actual["elapsed_seconds"]) > 0.0
+
+
+@pytest.mark.openmp
+@pytest.mark.numerical
+def test_maxwell3d_openmp_threads_preserve_traces_and_gradients() -> None:
+    require_native_backend()
+    example = make_maxwell3d_example(
+        shape=(10, 11, 12),
+        nt=10,
+        grid_spacing=0.02,
+        dt=4e-11,
+        frequency=80e6,
+        dtype=torch.float64,
+        device="cpu",
+        pml_width=2,
+        stencil=2,
+    )
+    residual = torch.randn_like(example.receiver_zeros())
+
+    def run(thread_count: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        epsilon = example.epsilon.clone().requires_grad_(True)
+        sigma = example.sigma.clone().requires_grad_(True)
+        receiver = example.run(
+            epsilon=epsilon,
+            sigma=sigma,
+            python_backend=False,
+            n_threads=thread_count,
+        )[-1]
+        (receiver * residual).sum().backward()
+        assert epsilon.grad is not None and sigma.grad is not None
+        return receiver.detach(), epsilon.grad.detach(), sigma.grad.detach()
+
+    serial = run(1)
+    parallel = run(4)
+    for actual, expected in zip(parallel, serial, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
 
 # --- test_workflow_distributed.py ---

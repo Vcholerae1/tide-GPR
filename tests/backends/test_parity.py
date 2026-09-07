@@ -151,6 +151,54 @@ def test_maxwell3d_native_cuda_matches_python_without_callback(n_threads):
 
 @pytest.mark.cuda
 @pytest.mark.numerical
+def test_maxwell3d_cuda_backward_without_pml() -> None:
+    require_cuda_backend()
+    example = make_maxwell3d_example(
+        shape=(24, 26, 28),
+        nt=4,
+        grid_spacing=0.02,
+        dt=4e-11,
+        frequency=120e6,
+        dtype=torch.float64,
+        device="cuda",
+        pml_width=0,
+        stencil=2,
+    )
+    source_amplitude = torch.linspace(
+        -0.5, 1.0, 8, device="cuda", dtype=torch.float64
+    ).reshape(2, 1, 4)
+    source_location = torch.tensor([[[12, 13, 10]], [[12, 13, 16]]], device="cuda")
+    receiver_location = torch.tensor(
+        [
+            [[12, 13, 12], [12, 13, 18]],
+            [[12, 13, 12], [12, 13, 18]],
+        ],
+        device="cuda",
+    )
+
+    def gradient(*, python_backend: bool) -> torch.Tensor:
+        epsilon = example.epsilon.clone().requires_grad_(True)
+        receiver = example.run(
+            epsilon=epsilon,
+            source_amplitude=source_amplitude,
+            source_location=source_location,
+            receiver_location=receiver_location,
+            python_backend=python_backend,
+        )[-1]
+        receiver.sum().backward()
+        assert epsilon.grad is not None
+        return epsilon.grad
+
+    torch.testing.assert_close(
+        gradient(python_backend=False),
+        gradient(python_backend=True),
+        atol=1e-10,
+        rtol=1e-10,
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.numerical
 def test_maxwell3d_cuda_internal_compact_state_restart_matches_full_run() -> None:
     require_cuda_backend()
     example = _example(torch.device("cuda"))

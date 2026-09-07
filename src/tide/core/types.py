@@ -27,8 +27,6 @@ class FallbackPolicy(StrEnum):
 class StorageMode(StrEnum):
     AUTO = "auto"
     DEVICE = "device"
-    CPU = "cpu"
-    DISK = "disk"
     NONE = "none"
 
 
@@ -65,26 +63,15 @@ MODEL_GRADIENT_TARGETS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class StorageOptions:
-    """Snapshot storage policy after compatibility normalization."""
+    """Device snapshot storage policy after compatibility normalization."""
 
     mode: StorageMode = StorageMode.DEVICE
-    path: str = "."
     compression: bool | str = False
     bytes_limit_device: int | None = None
-    bytes_limit_host: int | None = None
-    chunk_steps: int = 0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.path, str) or not self.path:
-            raise ValueError("storage path must be a non-empty string.")
-        for name, value in (
-            ("bytes_limit_device", self.bytes_limit_device),
-            ("bytes_limit_host", self.bytes_limit_host),
-        ):
-            if value is not None and value < 0:
-                raise ValueError(f"{name} must be non-negative when provided.")
-        if self.chunk_steps < 0:
-            raise ValueError("storage_chunk_steps must be non-negative.")
+        if self.bytes_limit_device is not None and self.bytes_limit_device < 0:
+            raise ValueError("bytes_limit_device must be non-negative when provided.")
 
 
 @dataclass(frozen=True, slots=True)

@@ -20,6 +20,7 @@ from .tm2d_born_cuda import borntm_c_cuda
 from .tm2d_born_python import borntm_python
 from ..core import derive_gradient_targets
 from .dispatch import compile_execution_policy
+from .validation_internal import _validate_location_bounds
 
 
 @runtime_typecheck
@@ -36,8 +37,6 @@ def borntm(
     *,
     depsilon: Model2D | None = None,
     dsigma: Model2D | None = None,
-    dca: Model2D | None = None,
-    dcb: Model2D | None = None,
     stencil: int = 2,
     pml_width: int | Sequence[int] = 20,
     max_vel: float | None = None,
@@ -57,17 +56,14 @@ def borntm(
     dm_Hz_x_0: Field2DLike | None = None,
     nt: int | None = None,
     model_gradient_sampling_interval: int = 1,
-    parameterization: Literal["epsilon_sigma", "ca_cb"] = "epsilon_sigma",
     linearize_source: bool = True,
     freq_taper_frac: float = 0.0,
     time_pad_frac: float = 0.0,
     time_taper: bool = False,
-    python_backend: Literal["eager", "jit", "compile"] | bool = False,
-    storage_mode: Literal["device", "cpu", "disk", "none", "auto"] = "device",
-    storage_path: str = ".",
+    python_backend: bool | str = False,
+    storage_mode: Literal["device", "none", "auto"] = "device",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
     n_threads: int | None = None,
     fallback: Literal["reference", "error"] = "reference",
 ) -> tuple[torch.Tensor, ...]:
@@ -81,15 +77,30 @@ def borntm(
     4. scattered receiver amplitudes.
 
     ``borntm`` computes the Born scattered field ``J(m)v``. The scattered field
-    remains linear in the perturbation inputs (`depsilon`, `dsigma`, `dca`,
-    `dcb`), while the operator is differentiable with respect to the background
+    remains linear in the physical perturbations (`depsilon`, `dsigma`), while
+    the operator is differentiable with respect to the physical background
     model (`epsilon`, `sigma`) as well. Gradients with respect to `mu`, source
     amplitudes, or initial wavefields are not supported by the native backend;
     the capability matrix routes those plans to the Python reference backend
     (or raises when `fallback="error"`).
+
+    Model boundaries are differentiable: both materials and their directions
+    are replicate-extended through the PML and finite-difference halo. Their
+    adjoints accumulate padded-domain sensitivities back onto model edges.
     """
     if epsilon.ndim != 2:
         raise NotImplementedError("borntm currently supports a single 2D model only.")
+    for location, name in (
+        (source_location, "Source location"),
+        (receiver_location, "Receiver location"),
+        (bg_receiver_location, "Background receiver location"),
+    ):
+        _validate_location_bounds(
+            location,
+            shape=(epsilon.shape[-2], epsilon.shape[-1]),
+            name=name,
+            check_lower_bound=True,
+        )
     execution = compile_execution_policy(
         requested_backend=python_backend,
         operation="jvp",
@@ -98,10 +109,8 @@ def borntm(
         sigma=sigma,
         mu=mu,
         storage_mode=storage_mode,
-        storage_path=storage_path,
         storage_compression=storage_compression,
         storage_bytes_limit_device=storage_bytes_limit_device,
-        storage_bytes_limit_host=storage_bytes_limit_host,
         fallback=fallback,
         n_threads=n_threads,
         model_gradient_sampling_interval=model_gradient_sampling_interval,
@@ -109,7 +118,7 @@ def borntm(
             epsilon=epsilon,
             sigma=sigma,
             mu=mu,
-            perturbation_tensors=(depsilon, dsigma, dca, dcb),
+            perturbation_tensors=(depsilon, dsigma),
             source_amplitude=source_amplitude,
             state_tensors=(
                 Ey_0,
@@ -168,8 +177,8 @@ def borntm(
             mu,
             depsilon,
             dsigma,
-            dca,
-            dcb,
+            None,
+            None,
             grid_spacing,
             inner_dt,
             source_amplitude_internal,
@@ -194,7 +203,6 @@ def borntm(
             dm_Hx_z_0=dm_Hx_z_0,
             dm_Hz_x_0=dm_Hz_x_0,
             nt=nt_internal,
-            parameterization=parameterization,
             linearize_source=linearize_source,
         )
     else:
@@ -207,8 +215,6 @@ def borntm(
             mu,
             depsilon,
             dsigma,
-            dca,
-            dcb,
             grid_spacing,
             inner_dt,
             source_amplitude_internal,
@@ -232,14 +238,11 @@ def borntm(
             dm_Hx_z_0,
             dm_Hz_x_0,
             nt_internal,
-            parameterization,
             model_gradient_sampling_interval,
             linearize_source,
             storage_mode=storage_mode,
-            storage_path=storage_path,
             storage_compression=storage_compression,
             storage_bytes_limit_device=storage_bytes_limit_device,
-            storage_bytes_limit_host=storage_bytes_limit_host,
             n_threads=n_threads,
             return_background_receiver_amplitudes=capture_native_background,
         )
@@ -278,11 +281,8 @@ def borntm(
                 save_snapshots=False,
                 python_backend=False,
                 storage_mode="none",
-                storage_path=storage_path,
                 storage_compression=False,
                 storage_bytes_limit_device=storage_bytes_limit_device,
-                storage_bytes_limit_host=storage_bytes_limit_host,
-                storage_chunk_steps=0,
                 n_threads=n_threads,
             )
 

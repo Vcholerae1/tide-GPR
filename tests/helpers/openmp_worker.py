@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import tide
 import time
 import torch
@@ -12,7 +13,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    torch.set_num_threads(1)
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "1")))
     dtype = torch.float64
     ny, nx, nt = 26, 30, 100
     epsilon = torch.full((ny, nx), 4.0, dtype=dtype, requires_grad=True)
@@ -54,6 +55,7 @@ def main() -> None:
             "epsilon_gradient": epsilon.grad.detach(),
             "sigma_gradient": sigma.grad.detach(),
             "elapsed_seconds": elapsed_seconds,
+            "thread_count": torch.get_num_threads(),
         },
         args.output,
     )

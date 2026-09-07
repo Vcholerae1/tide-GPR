@@ -1,5 +1,7 @@
 namespace FUNC(Inst) {
 constexpr int kFdPad = ::tide::StencilTraits<TIDE_STENCIL>::FD_PAD;
+constexpr TIDE_DTYPE kEp0 = (TIDE_DTYPE)8.8541878128e-12;
+constexpr TIDE_DTYPE kMu0 = (TIDE_DTYPE)1.2566370614359173e-6;
 static inline void clear_work_halo(TIDE_DTYPE *__restrict const work,
                                    int64_t const shot_offset, int64_t const ny,
                                    int64_t const nx) {
@@ -124,7 +126,7 @@ static void forward_kernel_e_with_storage(
         forward_kernel_e_with_storage_core<TIDE_DTYPE, TIDE_DTYPE,
                                            TIDE_STENCIL>(
             params, ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ey_store, curl_h_store,
-            ca_requires_grad, cb_requires_grad, y, x, shot_idx);
+            ca_requires_grad, cb_requires_grad, true, y, x, shot_idx);
       }
     }
   }
@@ -174,7 +176,7 @@ static void forward_kernel_e_with_storage_bf16(
         forward_kernel_e_with_storage_core<TIDE_DTYPE, tide_bfloat16,
                                            TIDE_STENCIL>(
             params, ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ey_store, curl_h_store,
-            ca_requires_grad, cb_requires_grad, y, x, shot_idx);
+            ca_requires_grad, cb_requires_grad, true, y, x, shot_idx);
       }
     }
   }
@@ -545,10 +547,7 @@ static inline void forward_step_with_storage(
     int64_t const pml_y1, int64_t const pml_x0, int64_t const pml_x1,
     bool const ca_batched, bool const cb_batched,
     StoreT *__restrict const ey_store_1, StoreT *__restrict const curl_store_1,
-    bool const store_ey, bool const store_curl, int64_t const storage_mode,
-    FILE *const *const fp_ey, FILE *const *const fp_curl,
-    int64_t const store_offset, int64_t const step_idx,
-    int64_t const shot_bytes_uncomp) {
+    bool const store_ey, bool const store_curl, int64_t const store_offset) {
   StoreT *const ey_store_1_t = store_ey ? (ey_store_1 + store_offset) : NULL;
   StoreT *const curl_store_1_t =
       store_curl ? (curl_store_1 + store_offset) : NULL;
@@ -559,22 +558,6 @@ static inline void forward_step_with_storage(
       pml_x0, pml_x1, ca_batched, cb_batched, store_ey, store_curl,
       ey_store_1_t, curl_store_1_t);
 
-  if (storage_mode == STORAGE_DISK) {
-    if (store_ey) {
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        storage_save_snapshot_cpu((void *)(ey_store_1_t + shot * shot_numel),
-                                  fp_ey[shot], storage_mode, step_idx,
-                                  (size_t)shot_bytes_uncomp);
-      }
-    }
-    if (store_curl) {
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        storage_save_snapshot_cpu(
-            (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-            storage_mode, step_idx, (size_t)shot_bytes_uncomp);
-      }
-    }
-  }
 }
 
 template <typename StoreT>
@@ -608,10 +591,8 @@ static inline void born_step_with_storage(
     StoreT *__restrict const ey_store_1, StoreT *__restrict const curl_store_1,
     StoreT *__restrict const dey_store_1,
     StoreT *__restrict const dcurl_store_1,
-    bool const store_ey, bool const store_curl, int64_t const storage_mode,
-    FILE *const *const fp_ey, FILE *const *const fp_curl,
-    int64_t const store_offset, int64_t const step_idx,
-    int64_t const shot_bytes_uncomp) {
+    bool const store_ey, bool const store_curl, int64_t const store_offset,
+    int64_t const step_idx) {
   StoreT *const ey_store_1_t = store_ey ? (ey_store_1 + store_offset) : NULL;
   StoreT *const curl_store_1_t =
       store_curl ? (curl_store_1 + store_offset) : NULL;
@@ -632,22 +613,6 @@ static inline void born_step_with_storage(
       cb_batched, store_ey, store_curl, ey_store_1_t, curl_store_1_t,
       dey_store_1_t, dcurl_store_1_t);
 
-  if (storage_mode == STORAGE_DISK) {
-    if (store_ey) {
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        storage_save_snapshot_cpu((void *)(ey_store_1_t + shot * shot_numel),
-                                  fp_ey[shot], storage_mode, step_idx,
-                                  (size_t)shot_bytes_uncomp);
-      }
-    }
-    if (store_curl) {
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        storage_save_snapshot_cpu(
-            (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-            storage_mode, step_idx, (size_t)shot_bytes_uncomp);
-      }
-    }
-  }
 }
 
 template <typename StoreT>
@@ -679,6 +644,48 @@ static inline void coeff_grad(
           TIDE_DTYPE const curl_h_n =
               ::tide::decode_snapshot<StoreT, TIDE_DTYPE>(curl_store[i]);
           grad_cb[i] += lambda_val * curl_h_n * (TIDE_DTYPE)step_ratio;
+        }
+      }
+    }
+  }
+}
+
+template <typename StoreT>
+static inline void physical_grad(
+    TIDE_DTYPE const *__restrict const lambda_ey,
+    StoreT const *__restrict const delta_ey_store,
+    StoreT const *__restrict const mean_ey_store,
+    TIDE_DTYPE const *__restrict const cb,
+    TIDE_DTYPE *__restrict const grad_epsilon,
+    TIDE_DTYPE *__restrict const grad_sigma, int64_t const n_shots,
+    int64_t const ny, int64_t const nx, int64_t const shot_numel,
+    bool const epsilon_requires_grad, bool const sigma_requires_grad,
+    bool const cb_batched, TIDE_DTYPE const dt, int64_t const step_ratio) {
+  (void)cb;
+  (void)cb_batched;
+  TIDE_OMP_INDEX shot_idx;
+  TIDE_OMP_INDEX y;
+  TIDE_OMP_INDEX x;
+  TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(n_shots >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+  for (shot_idx = 0; shot_idx < n_shots; ++shot_idx) {
+    for (y = kFdPad; y < ny - kFdPad + 1; ++y) {
+      for (x = kFdPad; x < nx - kFdPad + 1; ++x) {
+        int64_t const j = y * nx + x;
+        int64_t const i = shot_idx * shot_numel + j;
+        TIDE_DTYPE const lambda_value = lambda_ey[i];
+        if (epsilon_requires_grad && delta_ey_store != NULL) {
+          TIDE_DTYPE const weighted_delta_ey =
+              ::tide::decode_snapshot<StoreT, TIDE_DTYPE>(
+                  delta_ey_store[i]);
+          grad_epsilon[i] -= lambda_value * kEp0 / dt * weighted_delta_ey *
+                             (TIDE_DTYPE)step_ratio;
+        }
+        if (sigma_requires_grad && mean_ey_store != NULL) {
+          TIDE_DTYPE const weighted_mean_ey =
+              ::tide::decode_snapshot<StoreT, TIDE_DTYPE>(
+                  mean_ey_store[i]);
+          grad_sigma[i] -= lambda_value * weighted_mean_ey *
+                           (TIDE_DTYPE)step_ratio;
         }
       }
     }
@@ -724,14 +731,127 @@ static inline void born_backward_apply_e_to_h(
   }
 }
 
-#ifdef __cplusplus
-extern "C"
-#endif
-#ifdef _WIN32
-    __declspec(dllexport)
-#endif
-    void
-    FUNC(forward)(
+extern "C" void FUNC(prepare_material)(
+    TIDE_DTYPE const *const epsilon, TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu, TIDE_DTYPE *const ca, TIDE_DTYPE *const cb,
+    TIDE_DTYPE *const cq, TIDE_DTYPE const dt, int64_t const numel,
+    int64_t const device, void *const compute_stream) {
+  (void)device;
+  (void)compute_stream;
+  TIDE_OMP_INDEX i;
+TIDE_OMP_PARALLEL_FOR
+  for (i = 0; i < numel; ++i) {
+    TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+    TIDE_DTYPE const denominator =
+        epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+    ca[i] = (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+    cb[i] = dt / denominator;
+    cq[i] = dt / (kMu0 * mu[i]);
+  }
+}
+
+extern "C" void FUNC(prepare_born_material)(
+    TIDE_DTYPE const *const epsilon, TIDE_DTYPE const *const sigma,
+    TIDE_DTYPE const *const mu, TIDE_DTYPE const *const depsilon,
+    TIDE_DTYPE const *const dsigma, TIDE_DTYPE *const ca,
+    TIDE_DTYPE *const cb, TIDE_DTYPE *const cq, TIDE_DTYPE *const dca,
+    TIDE_DTYPE *const dcb, TIDE_DTYPE const dt, int64_t const numel,
+    int64_t const device, void *const compute_stream) {
+  (void)device;
+  (void)compute_stream;
+  TIDE_OMP_INDEX i;
+TIDE_OMP_PARALLEL_FOR
+  for (i = 0; i < numel; ++i) {
+    TIDE_DTYPE const epsilon_abs = kEp0 * epsilon[i];
+    TIDE_DTYPE const denominator =
+        epsilon_abs + (TIDE_DTYPE)0.5 * sigma[i] * dt;
+    TIDE_DTYPE const ca_value =
+        (epsilon_abs - (TIDE_DTYPE)0.5 * sigma[i] * dt) / denominator;
+    TIDE_DTYPE const cb_value = dt / denominator;
+    ca[i] = ca_value;
+    cb[i] = cb_value;
+    cq[i] = dt / (kMu0 * mu[i]);
+    TIDE_DTYPE const cb_sq = cb_value * cb_value;
+    dca[i] = ((TIDE_DTYPE)1 - ca_value) * cb_value / dt * kEp0 *
+                 depsilon[i] -
+             (TIDE_DTYPE)0.5 * ((TIDE_DTYPE)1 + ca_value) * cb_value *
+                 dsigma[i];
+    dcb[i] = -cb_sq / dt * kEp0 * depsilon[i] -
+             (TIDE_DTYPE)0.5 * cb_sq * dsigma[i];
+  }
+}
+
+
+extern "C" void FUNC(prepare_source)(
+    TIDE_DTYPE const *const source, TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i, TIDE_DTYPE *const f,
+    TIDE_DTYPE const source_coeff, int64_t const nt,
+    int64_t const n_shots, int64_t const n_sources,
+    int64_t const model_numel, bool const cb_batched, int64_t const device,
+    void *const compute_stream) {
+  (void)device;
+  (void)compute_stream;
+  int64_t const sample_count = nt * n_shots * n_sources;
+  TIDE_OMP_INDEX i;
+TIDE_OMP_PARALLEL_FOR
+  for (i = 0; i < sample_count; ++i) {
+    int64_t const shot = (i / n_sources) % n_shots;
+    int64_t const source_idx = i % n_sources;
+    int64_t const model_idx = sources_i[shot * n_sources + source_idx];
+    if (model_idx < 0 || model_idx >= model_numel) {
+      f[i] = (TIDE_DTYPE)0;
+      continue;
+    }
+    int64_t const cb_idx = (cb_batched ? shot * model_numel : 0) + model_idx;
+    f[i] = source[i] * cb[cb_idx] * source_coeff;
+  }
+}
+
+extern "C" void FUNC(source_vjp)(
+    TIDE_DTYPE const *const source, TIDE_DTYPE const *const cb,
+    int64_t const *const sources_i, TIDE_DTYPE const *const grad_f,
+    TIDE_DTYPE *const grad_source, TIDE_DTYPE *const grad_epsilon,
+    TIDE_DTYPE *const grad_sigma, TIDE_DTYPE const source_coeff,
+    TIDE_DTYPE const dt, int64_t const nt, int64_t const n_shots,
+    int64_t const n_sources, int64_t const model_numel,
+    bool const cb_batched, bool const epsilon_requires_grad,
+    bool const sigma_requires_grad, int64_t const device,
+    void *const compute_stream) {
+  (void)device;
+  (void)compute_stream;
+  for (int64_t t = 0; t < nt; ++t) {
+    for (int64_t shot = 0; shot < n_shots; ++shot) {
+      for (int64_t source_idx = 0; source_idx < n_sources; ++source_idx) {
+        int64_t const sample_idx =
+            (t * n_shots + shot) * n_sources + source_idx;
+        int64_t const model_idx = sources_i[shot * n_sources + source_idx];
+        if (model_idx < 0 || model_idx >= model_numel) {
+          if (grad_source != NULL) {
+            grad_source[sample_idx] = (TIDE_DTYPE)0;
+          }
+          continue;
+        }
+        int64_t const output_idx =
+            (cb_batched ? shot * model_numel : 0) + model_idx;
+        TIDE_DTYPE const cb_value = cb[output_idx];
+        TIDE_DTYPE const adjoint = grad_f[sample_idx];
+        if (grad_source != NULL) {
+          grad_source[sample_idx] = adjoint * cb_value * source_coeff;
+        }
+        TIDE_DTYPE const common =
+            adjoint * source[sample_idx] * source_coeff * cb_value * cb_value;
+        if (epsilon_requires_grad && grad_epsilon != NULL) {
+          grad_epsilon[output_idx] -= common * kEp0 / dt;
+        }
+        if (sigma_requires_grad && grad_sigma != NULL) {
+          grad_sigma[output_idx] -= (TIDE_DTYPE)0.5 * common;
+        }
+      }
+    }
+  }
+}
+
+static void FUNC(forward_no_storage)(
         TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
         TIDE_DTYPE const *const cq, TIDE_DTYPE const *const f,
         TIDE_DTYPE *const ey, TIDE_DTYPE *const hx, TIDE_DTYPE *const hz,
@@ -818,10 +938,8 @@ extern "C"
 }
 
 /*
- * Forward with storage for backward pass
- *
- * This function performs forward propagation while storing the values
- * needed for gradient computation in the backward pass.
+ * Unified forward propagation. A null storage descriptor selects the
+ * allocation-free inference path; a descriptor enables snapshot capture.
  */
 #ifdef __cplusplus
 extern "C"
@@ -830,15 +948,16 @@ extern "C"
     __declspec(dllexport)
 #endif
     void
-    FUNC(forward_with_storage)(
+    FUNC(forward)(
         TIDE_DTYPE const *const ca, TIDE_DTYPE const *const cb,
         TIDE_DTYPE const *const cq, TIDE_DTYPE const *const f,
         TIDE_DTYPE *const ey, TIDE_DTYPE *const hx, TIDE_DTYPE *const hz,
         TIDE_DTYPE *const m_ey_x, TIDE_DTYPE *const m_ey_z,
-        TIDE_DTYPE *const m_hx_z, TIDE_DTYPE *const m_hz_x, TIDE_DTYPE *const r,
-        TIDE_DTYPE *const ey_store_1, void *const ey_store_3,
-        char const *const *const ey_filenames, TIDE_DTYPE *const curl_store_1,
-        void *const curl_store_3, char const *const *const curl_filenames,
+        TIDE_DTYPE *const m_hx_z, TIDE_DTYPE *const m_hz_x,
+        TIDE_DTYPE const *const debye_a, TIDE_DTYPE const *const debye_b,
+        TIDE_DTYPE const *const debye_cp, TIDE_DTYPE *const polarization,
+        TIDE_DTYPE *const ey_prev, TIDE_DTYPE *const r,
+        int64_t const n_poles,
         TIDE_DTYPE const *const ay, TIDE_DTYPE const *const by,
         TIDE_DTYPE const *const ayh, TIDE_DTYPE const *const byh,
         TIDE_DTYPE const *const ax, TIDE_DTYPE const *const bx,
@@ -850,14 +969,41 @@ extern "C"
         int64_t const nt, int64_t const n_shots, int64_t const ny,
         int64_t const nx, int64_t const n_sources_per_shot,
         int64_t const n_receivers_per_shot, int64_t const step_ratio,
-        int64_t const storage_mode, int64_t const storage_format,
-        int64_t const shot_bytes_uncomp,
-        bool const ca_requires_grad, bool const cb_requires_grad,
+        bool const has_dispersion,
         bool const ca_batched, bool const cb_batched, bool const cq_batched,
         int64_t const start_t, int64_t const pml_y0, int64_t const pml_x0,
         int64_t const pml_y1, int64_t const pml_x1, int64_t const n_threads,
-        int64_t const device /* unused for CPU */, void *const compute_stream,
-        void *const storage_stream) {
+        int64_t const device, void *const compute_stream,
+        TideForwardStorage const *const storage) {
+  if (storage == NULL) {
+    FUNC(forward_no_storage)(
+        ca, cb, cq, f, ey, hx, hz, m_ey_x, m_ey_z, m_hx_z, m_hz_x,
+        debye_a, debye_b, debye_cp, polarization, ey_prev, r, n_poles,
+        ay, by, ayh, byh, ax, bx, axh, bxh, ky, kyh, kx, kxh,
+        sources_i, receivers_i, rdy, rdx, dt, nt, n_shots, ny, nx,
+        n_sources_per_shot, n_receivers_per_shot, step_ratio, has_dispersion,
+        ca_batched, cb_batched, cq_batched, start_t, pml_y0, pml_x0, pml_y1,
+        pml_x1, n_threads, device, compute_stream);
+    return;
+  }
+  if (has_dispersion) {
+    fprintf(stderr, "TM2D dispersion with snapshot storage is unsupported\n");
+    abort();
+  }
+  TIDE_DTYPE *const ey_store_1 =
+      (TIDE_DTYPE *)storage->slots[0].store_1;
+  void *const ey_store_3 = storage->slots[0].store_3;
+  char const *const *const ey_filenames = storage->slots[0].filenames;
+  TIDE_DTYPE *const curl_store_1 =
+      (TIDE_DTYPE *)storage->slots[1].store_1;
+  void *const curl_store_3 = storage->slots[1].store_3;
+  char const *const *const curl_filenames = storage->slots[1].filenames;
+  int64_t const storage_mode = storage->mode;
+  int64_t const storage_format = storage->format;
+  int64_t const shot_bytes_uncomp = storage->shot_bytes_uncomp;
+  bool const ca_requires_grad = storage->ca_requires_grad;
+  bool const cb_requires_grad = storage->cb_requires_grad;
+  void *const storage_stream = storage->stream;
 
   (void)device;
   (void)compute_stream;
@@ -876,22 +1022,6 @@ extern "C"
   int64_t const store_size = n_shots * shot_numel;
   bool const storage_bf16 = (storage_format == STORAGE_FORMAT_BF16);
 
-  FILE **fp_ey = NULL;
-  FILE **fp_curl = NULL;
-  if (storage_mode == STORAGE_DISK) {
-    if (ca_requires_grad) {
-      fp_ey = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_ey[shot] = fopen(ey_filenames[shot], "wb");
-      }
-    }
-    if (cb_requires_grad) {
-      fp_curl = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_curl[shot] = fopen(curl_filenames[shot], "wb");
-      }
-    }
-  }
 
   for (int64_t t = start_t; t < start_t + nt; ++t) {
     forward_kernel_h(cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh,
@@ -903,8 +1033,7 @@ extern "C"
     bool const store_curl = store_step && cb_requires_grad;
     int64_t const step_idx = t / step_ratio;
 
-    int64_t const store_offset =
-        (storage_mode == STORAGE_DEVICE ? step_idx * store_size : 0);
+    int64_t const store_offset = step_idx * store_size;
 
     if (storage_bf16) {
       forward_step_with_storage<tide_bfloat16>(
@@ -912,15 +1041,13 @@ extern "C"
           bxh, ky, kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0,
           pml_y1, pml_x0, pml_x1, ca_batched, cb_batched,
           (tide_bfloat16 *)ey_store_1, (tide_bfloat16 *)curl_store_1, store_ey,
-          store_curl, storage_mode, fp_ey, fp_curl, store_offset, step_idx,
-          shot_bytes_uncomp);
+          store_curl, store_offset);
     } else {
       forward_step_with_storage<TIDE_DTYPE>(
           ca, cb, hx, hz, ey, m_hx_z, m_hz_x, ay, ayh, ax, axh, by, byh, bx,
           bxh, ky, kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0,
           pml_y1, pml_x0, pml_x1, ca_batched, cb_batched, ey_store_1,
-          curl_store_1, store_ey, store_curl, storage_mode, fp_ey, fp_curl,
-          store_offset, step_idx, shot_bytes_uncomp);
+          curl_store_1, store_ey, store_curl, store_offset);
     }
 
     if (n_sources_per_shot > 0) {
@@ -935,16 +1062,6 @@ extern "C"
     }
   }
 
-  if (fp_ey != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_ey[shot]);
-    free(fp_ey);
-  }
-  if (fp_curl != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_curl[shot]);
-    free(fp_curl);
-  }
 #ifdef _OPENMP
   if (n_threads > 0) {
     omp_set_num_threads(prev_threads);
@@ -1102,22 +1219,6 @@ extern "C"
   int64_t const store_size = n_shots * shot_numel;
   bool const storage_bf16 = (storage_format == STORAGE_FORMAT_BF16);
 
-  FILE **fp_ey = NULL;
-  FILE **fp_curl = NULL;
-  if (storage_mode == STORAGE_DISK) {
-    if (ca_requires_grad) {
-      fp_ey = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_ey[shot] = fopen(ey_filenames[shot], "wb");
-      }
-    }
-    if (cb_requires_grad) {
-      fp_curl = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_curl[shot] = fopen(curl_filenames[shot], "wb");
-      }
-    }
-  }
 
   for (int64_t t = start_t; t < start_t + nt; ++t) {
     forward_kernel_h(cq, ey, hx, hz, m_ey_x, m_ey_z, ay, ayh, ax, axh, by, byh,
@@ -1131,8 +1232,7 @@ extern "C"
     bool const store_ey = store_step && ca_requires_grad;
     bool const store_curl = store_step && cb_requires_grad;
     int64_t const step_idx = t / step_ratio;
-    int64_t const store_offset =
-        (storage_mode == STORAGE_DEVICE ? step_idx * store_size : 0);
+    int64_t const store_offset = step_idx * store_size;
 
     if (storage_bf16) {
       born_step_with_storage<tide_bfloat16>(
@@ -1141,8 +1241,8 @@ extern "C"
           kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0,
           pml_x1, ca_batched, cb_batched, (tide_bfloat16 *)ey_store_1,
           (tide_bfloat16 *)curl_store_1, (tide_bfloat16 *)dey_store,
-          (tide_bfloat16 *)dcurl_store, store_ey, store_curl, storage_mode,
-          fp_ey, fp_curl, store_offset, step_idx, shot_bytes_uncomp);
+          (tide_bfloat16 *)dcurl_store, store_ey, store_curl, store_offset,
+          step_idx);
     } else {
       born_step_with_storage<TIDE_DTYPE>(
           ca, cb, dca, dcb, hx, hz, ey, m_hx_z, m_hz_x, dhx, dhz, dey,
@@ -1150,8 +1250,7 @@ extern "C"
           kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0,
           pml_x1, ca_batched, cb_batched, ey_store_1, curl_store_1,
           (TIDE_DTYPE *)dey_store, (TIDE_DTYPE *)dcurl_store, store_ey,
-          store_curl, storage_mode, fp_ey, fp_curl, store_offset, step_idx,
-          shot_bytes_uncomp);
+          store_curl, store_offset, step_idx);
     }
 
     if (n_sources_per_shot > 0) {
@@ -1173,16 +1272,6 @@ extern "C"
     }
   }
 
-  if (fp_ey != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_ey[shot]);
-    free(fp_ey);
-  }
-  if (fp_curl != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_curl[shot]);
-    free(fp_curl);
-  }
 #ifdef _OPENMP
   if (n_threads > 0) {
     omp_set_num_threads(prev_threads);
@@ -1362,10 +1451,118 @@ static void inverse_kernel_born_e_and_curl_no_pml(
   }
 }
 
+// The adjoint uses physical field coordinates, not forward-wave propagation.
+// Prepare each raw-derivative adjoint before gathering its
+// transpose so the in-place CPML recurrence has no cross-cell read/write race.
+static void backward_e_adj(
+    tide::GridParams<TIDE_DTYPE> const &params, TIDE_DTYPE const *cb,
+    TIDE_DTYPE const *lambda_ey, TIDE_DTYPE *lambda_hx,
+    TIDE_DTYPE *lambda_hz, TIDE_DTYPE *m_hx_z, TIDE_DTYPE *m_hz_x,
+    TIDE_DTYPE *work_x, TIDE_DTYPE *work_z) {
+  int const pad = tide::StencilTraits<TIDE_STENCIL>::FD_PAD;
+  TIDE_OMP_INDEX shot, y, x;
+  TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(params.n_shots >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+  for (shot = 0; shot < params.n_shots; ++shot) {
+    for (y = 0; y < params.ny; ++y) {
+      for (x = 0; x < params.nx; ++x) {
+        int64_t const j = y * params.nx + x;
+        int64_t const i = shot * params.shot_numel + j;
+        work_x[i] = work_z[i] = (TIDE_DTYPE)0;
+        if (y < pad || x < pad || y >= params.ny - pad + 1 ||
+            x >= params.nx - pad + 1) {
+          continue;
+        }
+        TIDE_DTYPE const q = (params.cb_batched ? cb[i] : cb[j]) * lambda_ey[i];
+        work_x[i] = q;
+        work_z[i] = -q;
+        if (x < params.pml_x0 || x >= params.pml_x1) {
+          m_hz_x[i] = params.bx[x] * m_hz_x[i] + q;
+          work_x[i] = q / params.kx[x] + params.ax[x] * m_hz_x[i];
+        }
+        if (y < params.pml_y0 || y >= params.pml_y1) {
+          m_hx_z[i] = params.by[y] * m_hx_z[i] - q;
+          work_z[i] = -q / params.ky[y] + params.ay[y] * m_hx_z[i];
+        }
+      }
+    }
+  }
+  TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(params.n_shots >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+  for (shot = 0; shot < params.n_shots; ++shot) {
+    for (y = pad; y < params.ny - pad + 1; ++y) {
+      for (x = pad; x < params.nx - pad + 1; ++x) {
+        tide::born_backward_apply_e_to_h_core<TIDE_DTYPE, TIDE_STENCIL>(
+            params, work_x, work_z, lambda_hx, lambda_hz, y, x, shot);
+      }
+    }
+  }
+}
+
+static void backward_h_adj(
+    tide::GridParams<TIDE_DTYPE> const &params, TIDE_DTYPE const *ca,
+    TIDE_DTYPE const *cq, TIDE_DTYPE const *lambda_hx,
+    TIDE_DTYPE const *lambda_hz, TIDE_DTYPE *lambda_ey,
+    TIDE_DTYPE *m_ey_x, TIDE_DTYPE *m_ey_z, TIDE_DTYPE *work_x,
+    TIDE_DTYPE *work_z) {
+  int const pad = tide::StencilTraits<TIDE_STENCIL>::FD_PAD;
+  int64_t const pml_x1h =
+      params.pml_x1 > params.pml_x0 ? params.pml_x1 - 1 : params.pml_x0;
+  int64_t const pml_y1h =
+      params.pml_y1 > params.pml_y0 ? params.pml_y1 - 1 : params.pml_y0;
+  TIDE_OMP_INDEX shot, y, x;
+  TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(params.n_shots >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+  for (shot = 0; shot < params.n_shots; ++shot) {
+    for (y = 0; y < params.ny; ++y) {
+      for (x = 0; x < params.nx; ++x) {
+        int64_t const j = y * params.nx + x;
+        int64_t const i = shot * params.shot_numel + j;
+        work_x[i] = work_z[i] = (TIDE_DTYPE)0;
+        if (y < pad || x < pad || y >= params.ny - pad + 1 ||
+            x >= params.nx - pad + 1) {
+          continue;
+        }
+        TIDE_DTYPE const cq_val = params.cq_batched ? cq[i] : cq[j];
+        if (x < params.nx - pad) {
+          TIDE_DTYPE const q = cq_val * lambda_hz[i];
+          work_x[i] = q;
+          if (x < params.pml_x0 || x >= pml_x1h) {
+            m_ey_x[i] = params.bxh[x] * m_ey_x[i] + q;
+            work_x[i] = q / params.kxh[x] + params.axh[x] * m_ey_x[i];
+          }
+        }
+        if (y < params.ny - pad) {
+          TIDE_DTYPE const q = -cq_val * lambda_hx[i];
+          work_z[i] = q;
+          if (y < params.pml_y0 || y >= pml_y1h) {
+            m_ey_z[i] = params.byh[y] * m_ey_z[i] + q;
+            work_z[i] = q / params.kyh[y] + params.ayh[y] * m_ey_z[i];
+          }
+        }
+      }
+    }
+  }
+  tide::GlobalFieldAccessor<TIDE_DTYPE> raw_x(work_x, params.nx);
+  tide::GlobalFieldAccessor<TIDE_DTYPE> raw_z(work_z, params.nx);
+  tide::ConstAccessor ones;
+  TIDE_OMP_PARALLEL_FOR_COLLAPSE3_IF(params.n_shots >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+  for (shot = 0; shot < params.n_shots; ++shot) {
+    for (y = pad; y < params.ny - pad + 1; ++y) {
+      for (x = pad; x < params.nx - pad + 1; ++x) {
+        int64_t const j = y * params.nx + x;
+        int64_t const base = shot * params.shot_numel;
+        int64_t const i = base + j;
+        lambda_ey[i] =
+            (params.ca_batched ? ca[i] : ca[j]) * lambda_ey[i] +
+            tide::DiffAdjoint<TIDE_STENCIL>::diff_xh1_adj(
+                raw_x, ones, base, y, x, params.nx, params.rdx) +
+            tide::DiffAdjoint<TIDE_STENCIL>::diff_yh1_adj(
+                raw_z, ones, base, y, x, params.nx, params.rdy);
+      }
+    }
+  }
+}
+
 template <typename StoreT>
 static void born_background_prepare_direct(
-    TIDE_DTYPE const *__restrict const cb,
-    TIDE_DTYPE const *__restrict const cq,
     TIDE_DTYPE const *__restrict const dca,
     TIDE_DTYPE const *__restrict const dcb,
     TIDE_DTYPE const *__restrict const lambda_sc_ey,
@@ -1375,7 +1572,10 @@ static void born_background_prepare_direct(
     TIDE_DTYPE *__restrict const grad_cb_shot,
     TIDE_DTYPE *__restrict const eta_source_old,
     TIDE_DTYPE *__restrict const work_x,
-    TIDE_DTYPE *__restrict const work_z, TIDE_DTYPE const *__restrict const ay,
+    TIDE_DTYPE *__restrict const work_z,
+    TIDE_DTYPE *__restrict const m_eta_hz_x,
+    TIDE_DTYPE *__restrict const m_eta_hx_z,
+    TIDE_DTYPE const *__restrict const ay,
     TIDE_DTYPE const *__restrict const ayh,
     TIDE_DTYPE const *__restrict const ax,
     TIDE_DTYPE const *__restrict const axh,
@@ -1390,14 +1590,14 @@ static void born_background_prepare_direct(
     TIDE_DTYPE const rdx, int64_t const n_shots, int64_t const ny,
     int64_t const nx, int64_t const shot_numel, int64_t const pml_y0,
     int64_t const pml_y1, int64_t const pml_x0, int64_t const pml_x1,
-    bool const dca_batched, bool const dcb_batched, bool const cq_batched,
+    bool const dca_batched, bool const dcb_batched,
     int64_t const step_ratio) {
 
   ::tide::GridParams<TIDE_DTYPE> params = {
       ay,      ayh,        ax,         axh,        by,     byh,    bx,
       bxh,     ky,         kyh,        kx,         kxh,    rdy,    rdx,
       n_shots, ny,         nx,         shot_numel, pml_y0, pml_y1, pml_x0,
-      pml_x1,  dca_batched, dcb_batched, cq_batched};
+      pml_x1,  dca_batched, dcb_batched, false};
 
   TIDE_OMP_INDEX shot_idx;
   TIDE_OMP_INDEX y;
@@ -1408,9 +1608,9 @@ static void born_background_prepare_direct(
       for (x = 0; x < nx; ++x) {
         ::tide::born_background_prepare_direct_core<TIDE_DTYPE, StoreT,
                                                     TIDE_STENCIL>(
-            params, cb, cq, dca, dcb, lambda_sc_ey, dey_old, dcurl_h_old,
+            params, dca, dcb, lambda_sc_ey, dey_old, dcurl_h_old,
             grad_ca_shot, grad_cb_shot, eta_source_old, work_x, work_z,
-            step_ratio, y, x, shot_idx);
+            m_eta_hz_x, m_eta_hx_z, step_ratio, y, x, shot_idx);
       }
     }
   }
@@ -1503,6 +1703,10 @@ extern "C"
   TIDE_DTYPE *const eta_ey = dey;
   TIDE_DTYPE *const eta_hx = dhx;
   TIDE_DTYPE *const eta_hz = dhz;
+  tide::GridParams<TIDE_DTYPE> const adjoint_params = {
+      ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
+      n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
+      ca_batched, cb_batched, cq_batched};
 
   if (!store_ey_needed || !store_curl_needed) {
     fprintf(stderr,
@@ -1522,22 +1726,6 @@ extern "C"
     abort();
   }
 
-  FILE **fp_ey = NULL;
-  FILE **fp_curl = NULL;
-  if (storage_mode == STORAGE_DISK) {
-    if (store_ey_needed) {
-      fp_ey = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_ey[shot] = fopen(ey_filenames[shot], "rb");
-      }
-    }
-    if (store_curl_needed) {
-      fp_curl = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_curl[shot] = fopen(curl_filenames[shot], "rb");
-      }
-    }
-  }
 
   memset(lambda_ey, 0, (size_t)store_size * sizeof(TIDE_DTYPE));
   memset(lambda_hx, 0, (size_t)store_size * sizeof(TIDE_DTYPE));
@@ -1560,8 +1748,7 @@ extern "C"
     bool const do_grad = (t % step_ratio) == 0;
     bool const load_ey = do_grad && store_ey_needed;
     bool const load_curl = do_grad && store_curl_needed;
-    int64_t const store_offset =
-        (storage_mode == STORAGE_DEVICE ? store_idx * store_size : 0);
+    int64_t const store_offset = store_idx * store_size;
     size_t const direct_store_offset =
         (size_t)store_idx * (size_t)shot_bytes_uncomp * (size_t)n_shots;
     void const *const dey_store_t =
@@ -1569,33 +1756,6 @@ extern "C"
     void const *const dcurl_store_t =
         (uint8_t const *)dcurl_store + direct_store_offset;
 
-    forward_kernel_h(cq, lambda_ey, lambda_hx, lambda_hz, m_lambda_ey_x,
-                     m_lambda_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-                     kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel,
-                     pml_y0, pml_y1, pml_x0, pml_x1, cq_batched);
-    forward_kernel_e_with_storage_dispatch(
-        ca, cb, lambda_hx, lambda_hz, lambda_ey, m_lambda_hx_z, m_lambda_hz_x,
-        ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
-        n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
-        ca_batched, cb_batched, false, false, (TIDE_DTYPE *)NULL,
-        (TIDE_DTYPE *)NULL);
-    forward_kernel_h(cq, eta_ey, eta_hx, eta_hz, m_eta_ey_x, m_eta_ey_z, ay,
-                     ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy,
-                     rdx, n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0,
-                     pml_x1, cq_batched);
-    forward_kernel_e_with_storage_dispatch(
-        ca, cb, eta_hx, eta_hz, eta_ey, m_eta_hx_z, m_eta_hz_x, ay, ayh, ax,
-        axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx, n_shots, ny, nx,
-        shot_numel, pml_y0, pml_y1, pml_x0, pml_x1, ca_batched, cb_batched,
-        false, false, (TIDE_DTYPE *)NULL, (TIDE_DTYPE *)NULL);
-    {
-      TIDE_OMP_INDEX i;
-      TIDE_OMP_PARALLEL_FOR_IF(store_size >= TIDE_OMP_MIN_PARALLEL_SHOTS)
-      for (i = 0; i < store_size; ++i) {
-        eta_ey[i] += eta_source_old[i];
-        eta_source_old[i] = (TIDE_DTYPE)0;
-      }
-    }
 
     if (n_receivers_per_shot > 0) {
       add_sources_ey(lambda_ey, grad_r + t * n_shots * n_receivers_per_shot,
@@ -1605,36 +1765,26 @@ extern "C"
           grad_background_r + t * n_shots * n_receivers_per_shot,
           receivers_i, n_shots, shot_numel, n_receivers_per_shot);
     }
+    backward_e_adj(
+        adjoint_params, cb, lambda_ey, lambda_hx, lambda_hz,
+        m_lambda_hx_z, m_lambda_hz_x, work_x, work_z);
+    backward_e_adj(
+        adjoint_params, cb, eta_ey, eta_hx, eta_hz,
+        m_eta_hx_z, m_eta_hz_x, work_x, work_z);
 
     if (do_grad && storage_bf16) {
       tide_bfloat16 *const ey_store_1_t =
           (tide_bfloat16 *)ey_store_1 + store_offset;
       tide_bfloat16 *const curl_store_1_t =
           (tide_bfloat16 *)curl_store_1 + store_offset;
-      if (storage_mode == STORAGE_DISK) {
-        if (load_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (load_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
       born_background_prepare_direct<tide_bfloat16>(
-          cb, cq, dca, dcb, lambda_ey,
+          dca, dcb, lambda_ey,
           (tide_bfloat16 const *)dey_store_t,
           (tide_bfloat16 const *)dcurl_store_t, grad_ca_shot, grad_cb_shot,
-          eta_source_old, work_x, work_z, ay, ayh, ax, axh, by, byh, bx, bxh,
+          eta_source_old, work_x, work_z, m_eta_hz_x, m_eta_hx_z,
+          ay, ayh, ax, axh, by, byh, bx, bxh,
           ky, kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0,
-          pml_y1, pml_x0, pml_x1, ca_batched, cb_batched, cq_batched,
-          step_ratio);
+          pml_y1, pml_x0, pml_x1, ca_batched, cb_batched, step_ratio);
       born_backward_apply_e_to_h(work_x, work_z, eta_hx, eta_hz, ay, ayh, ax,
                                  axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy,
                                  rdx, n_shots, ny, nx, shot_numel, pml_y0,
@@ -1645,30 +1795,14 @@ extern "C"
     } else if (do_grad) {
       TIDE_DTYPE *const ey_store_1_t = ey_store_1 + store_offset;
       TIDE_DTYPE *const curl_store_1_t = curl_store_1 + store_offset;
-      if (storage_mode == STORAGE_DISK) {
-        if (load_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (load_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
       born_background_prepare_direct<TIDE_DTYPE>(
-          cb, cq, dca, dcb, lambda_ey,
+          dca, dcb, lambda_ey,
           (TIDE_DTYPE const *)dey_store_t,
           (TIDE_DTYPE const *)dcurl_store_t, grad_ca_shot, grad_cb_shot,
-          eta_source_old, work_x, work_z, ay, ayh, ax, axh, by, byh, bx, bxh,
+          eta_source_old, work_x, work_z, m_eta_hz_x, m_eta_hx_z,
+          ay, ayh, ax, axh, by, byh, bx, bxh,
           ky, kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel, pml_y0,
-          pml_y1, pml_x0, pml_x1, ca_batched, cb_batched, cq_batched,
-          step_ratio);
+          pml_y1, pml_x0, pml_x1, ca_batched, cb_batched, step_ratio);
       born_backward_apply_e_to_h(work_x, work_z, eta_hx, eta_hz, ay, ayh, ax,
                                  axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy,
                                  rdx, n_shots, ny, nx, shot_numel, pml_y0,
@@ -1703,6 +1837,20 @@ extern "C"
                           sources_i, n_shots, shot_numel, n_sources_per_shot);
       record_receivers_ey(grad_f0 + t * n_shots * n_sources_per_shot, eta_ey,
                           sources_i, n_shots, shot_numel, n_sources_per_shot);
+    }
+    backward_h_adj(
+        adjoint_params, ca, cq, lambda_hx, lambda_hz, lambda_ey,
+        m_lambda_ey_x, m_lambda_ey_z, work_x, work_z);
+    backward_h_adj(
+        adjoint_params, ca, cq, eta_hx, eta_hz, eta_ey,
+        m_eta_ey_x, m_eta_ey_z, work_x, work_z);
+    {
+      TIDE_OMP_INDEX i;
+      TIDE_OMP_PARALLEL_FOR_IF(store_size >= TIDE_OMP_MIN_PARALLEL_SHOTS)
+      for (i = 0; i < store_size; ++i) {
+        eta_ey[i] += eta_source_old[i];
+        eta_source_old[i] = (TIDE_DTYPE)0;
+      }
     }
 
   }
@@ -1742,18 +1890,6 @@ extern "C"
       grad_cb[j] += sum_cb;
       grad_dcb[j] += sum_dcb;
     }
-  }
-  if (fp_ey != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot) {
-      fclose(fp_ey[shot]);
-    }
-    free(fp_ey);
-  }
-  if (fp_curl != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot) {
-      fclose(fp_curl[shot]);
-    }
-    free(fp_curl);
   }
 #ifdef _OPENMP
   if (n_threads > 0) {
@@ -1808,8 +1944,6 @@ extern "C"
   (void)dt;
   (void)ey_store_3;
   (void)curl_store_3;
-  (void)work_x;
-  (void)work_z;
 #ifdef _OPENMP
   int const prev_threads = omp_get_max_threads();
   if (n_threads > 0) {
@@ -1821,6 +1955,10 @@ extern "C"
 
   int64_t const shot_numel = ny * nx;
   int64_t const store_size = n_shots * shot_numel;
+  tide::GridParams<TIDE_DTYPE> const adjoint_params = {
+      ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
+      n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
+      ca_batched, cb_batched, cq_batched};
   bool const storage_bf16 = (storage_format == STORAGE_FORMAT_BF16);
   bool const reduce_grad_ca = ca_requires_grad && !ca_batched;
   bool const reduce_grad_cb = cb_requires_grad && !cb_batched;
@@ -1835,83 +1973,13 @@ extern "C"
     memset(grad_cb_accum, 0, (size_t)store_size * sizeof(TIDE_DTYPE));
   }
 
-  FILE **fp_ey = NULL;
-  FILE **fp_curl = NULL;
-  if (storage_mode == STORAGE_DISK) {
-    if (ca_requires_grad) {
-      fp_ey = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_ey[shot] = fopen(ey_filenames[shot], "rb");
-      }
-    }
-    if (cb_requires_grad) {
-      fp_curl = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_curl[shot] = fopen(curl_filenames[shot], "rb");
-      }
-    }
-  }
 
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
     int64_t const store_idx = t / step_ratio;
     bool const do_grad = (t % step_ratio) == 0;
     bool const grad_ey = do_grad && ca_requires_grad;
     bool const grad_curl = do_grad && cb_requires_grad;
-    int64_t const store_offset =
-        (storage_mode == STORAGE_DEVICE ? store_idx * store_size : 0);
-
-    if (storage_bf16) {
-      tide_bfloat16 *const ey_store_1_t =
-          (tide_bfloat16 *)ey_store_1 + store_offset;
-      tide_bfloat16 *const curl_store_1_t =
-          (tide_bfloat16 *)curl_store_1 + store_offset;
-      if (storage_mode == STORAGE_DISK) {
-        if (grad_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (grad_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
-    } else {
-      TIDE_DTYPE *const ey_store_1_t = ey_store_1 + store_offset;
-      TIDE_DTYPE *const curl_store_1_t = curl_store_1 + store_offset;
-      if (storage_mode == STORAGE_DISK) {
-        if (grad_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (grad_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
-    }
-
-    forward_kernel_h(cq, lambda_ey, lambda_hx, lambda_hz, m_lambda_ey_x,
-                     m_lambda_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-                     kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel,
-                     pml_y0, pml_y1, pml_x0, pml_x1, cq_batched);
-    forward_kernel_e_with_storage_dispatch(
-        ca, cb, lambda_hx, lambda_hz, lambda_ey, m_lambda_hx_z, m_lambda_hz_x,
-        ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
-        n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
-        ca_batched, cb_batched, false, false, (TIDE_DTYPE *)NULL,
-        (TIDE_DTYPE *)NULL);
+    int64_t const store_offset = store_idx * store_size;
 
     if (n_receivers_per_shot > 0) {
       add_sources_ey(lambda_ey, grad_r + t * n_shots * n_receivers_per_shot,
@@ -1939,6 +2007,10 @@ extern "C"
           grad_curl ? curl_store_1_t : NULL, grad_ca_accum, grad_cb_accum,
           n_shots, ny, nx, shot_numel, grad_ey, grad_curl, step_ratio);
     }
+    backward_e_adj(adjoint_params, cb, lambda_ey, lambda_hx, lambda_hz,
+                   m_lambda_hx_z, m_lambda_hz_x, work_x, work_z);
+    backward_h_adj(adjoint_params, ca, cq, lambda_hx, lambda_hz, lambda_ey,
+                   m_lambda_ey_x, m_lambda_ey_z, work_x, work_z);
   }
 
   if (reduce_grad_ca) {
@@ -1960,16 +2032,6 @@ extern "C"
     }
   }
 
-  if (fp_ey != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_ey[shot]);
-    free(fp_ey);
-  }
-  if (fp_curl != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_curl[shot]);
-    free(fp_curl);
-  }
 #ifdef _OPENMP
   if (n_threads > 0) {
     omp_set_num_threads(prev_threads);
@@ -2023,7 +2085,8 @@ extern "C"
         int64_t const storage_mode, int64_t const storage_format,
         int64_t const shot_bytes_uncomp,
         bool const ca_requires_grad, bool const cb_requires_grad,
-        bool const ca_batched, bool const cb_batched, bool const cq_batched,
+        bool const physical_snapshots, bool const ca_batched,
+        bool const cb_batched, bool const cq_batched,
         int64_t const start_t, int64_t const pml_y0, int64_t const pml_x0,
         int64_t const pml_y1, int64_t const pml_x1, int64_t const n_threads,
         int64_t const device /* unused for CPU */, void *const compute_stream,
@@ -2032,7 +2095,6 @@ extern "C"
   (void)device;
   (void)compute_stream;
   (void)storage_stream;
-  (void)adjoint_memory_scratch;
   (void)ey_store_3;
   (void)curl_store_3;
 #ifdef _OPENMP
@@ -2046,6 +2108,12 @@ extern "C"
 
   int64_t const shot_numel = ny * nx;
   int64_t const store_size = n_shots * shot_numel;
+  TIDE_DTYPE *const work_x = adjoint_memory_scratch;
+  TIDE_DTYPE *const work_z = adjoint_memory_scratch + store_size;
+  tide::GridParams<TIDE_DTYPE> const adjoint_params = {
+      ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
+      n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
+      ca_batched, cb_batched, cq_batched};
   bool const storage_bf16 = (storage_format == STORAGE_FORMAT_BF16);
   bool const reduce_grad_ca = ca_requires_grad && !ca_batched;
   bool const reduce_grad_cb = cb_requires_grad && !cb_batched;
@@ -2059,87 +2127,13 @@ extern "C"
     grad_cb_accum = grad_cb_shot;
     memset(grad_cb_accum, 0, (size_t)store_size * sizeof(TIDE_DTYPE));
   }
-  FILE **fp_ey = NULL;
-  FILE **fp_curl = NULL;
-  if (storage_mode == STORAGE_DISK) {
-    if (ca_requires_grad) {
-      fp_ey = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_ey[shot] = fopen(ey_filenames[shot], "rb");
-      }
-    }
-    if (cb_requires_grad) {
-      fp_curl = (FILE **)malloc((size_t)n_shots * sizeof(FILE *));
-      for (int64_t shot = 0; shot < n_shots; ++shot) {
-        fp_curl[shot] = fopen(curl_filenames[shot], "rb");
-      }
-    }
-  }
 
   for (int64_t t = start_t - 1; t >= start_t - nt; --t) {
-    // Determine storage index for this time step
     int64_t const store_idx = t / step_ratio;
     bool const do_grad = (t % step_ratio) == 0;
     bool const grad_ey = do_grad && ca_requires_grad;
     bool const grad_curl = do_grad && cb_requires_grad;
-
-    int64_t const store_offset =
-        (storage_mode == STORAGE_DEVICE ? store_idx * store_size : 0);
-
-    if (storage_bf16) {
-      tide_bfloat16 *const ey_store_1_t =
-          (tide_bfloat16 *)ey_store_1 + store_offset;
-      tide_bfloat16 *const curl_store_1_t =
-          (tide_bfloat16 *)curl_store_1 + store_offset;
-
-      if (storage_mode == STORAGE_DISK) {
-        if (grad_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (grad_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
-    } else {
-      TIDE_DTYPE *const ey_store_1_t = ey_store_1 + store_offset;
-      TIDE_DTYPE *const curl_store_1_t = curl_store_1 + store_offset;
-
-      if (storage_mode == STORAGE_DISK) {
-        if (grad_ey) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(ey_store_1_t + shot * shot_numel), fp_ey[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-        if (grad_curl) {
-          for (int64_t shot = 0; shot < n_shots; ++shot) {
-            storage_load_snapshot_cpu(
-                (void *)(curl_store_1_t + shot * shot_numel), fp_curl[shot],
-                storage_mode, store_idx, (size_t)shot_bytes_uncomp);
-          }
-        }
-      }
-    }
-
-    forward_kernel_h(cq, lambda_ey, lambda_hx, lambda_hz, m_lambda_ey_x,
-                     m_lambda_ey_z, ay, ayh, ax, axh, by, byh, bx, bxh, ky,
-                     kyh, kx, kxh, rdy, rdx, n_shots, ny, nx, shot_numel,
-                     pml_y0, pml_y1, pml_x0, pml_x1, cq_batched);
-    forward_kernel_e_with_storage_dispatch(
-        ca, cb, lambda_hx, lambda_hz, lambda_ey, m_lambda_hx_z, m_lambda_hz_x,
-        ay, ayh, ax, axh, by, byh, bx, bxh, ky, kyh, kx, kxh, rdy, rdx,
-        n_shots, ny, nx, shot_numel, pml_y0, pml_y1, pml_x0, pml_x1,
-        ca_batched, cb_batched, false, false, (TIDE_DTYPE *)NULL,
-        (TIDE_DTYPE *)NULL);
+    int64_t const store_offset = store_idx * store_size;
 
     if (n_receivers_per_shot > 0) {
       add_sources_ey(lambda_ey, grad_r + t * n_shots * n_receivers_per_shot,
@@ -2156,20 +2150,40 @@ extern "C"
           (tide_bfloat16 *)ey_store_1 + store_offset;
       tide_bfloat16 *const curl_store_1_t =
           (tide_bfloat16 *)curl_store_1 + store_offset;
-      coeff_grad<tide_bfloat16>(
-          lambda_ey, grad_ey ? ey_store_1_t : NULL,
-          grad_curl ? curl_store_1_t : NULL, grad_ca_accum, grad_cb_accum,
-          n_shots, ny, nx, shot_numel, grad_ey, grad_curl, step_ratio);
+      if (physical_snapshots) {
+        physical_grad<tide_bfloat16>(
+            lambda_ey, grad_ey ? ey_store_1_t : NULL,
+            grad_curl ? curl_store_1_t : NULL, cb, grad_ca_accum, grad_cb_accum,
+            n_shots, ny, nx, shot_numel, grad_ey, grad_curl, cb_batched, dt,
+            step_ratio);
+      } else {
+        coeff_grad<tide_bfloat16>(
+            lambda_ey, grad_ey ? ey_store_1_t : NULL,
+            grad_curl ? curl_store_1_t : NULL, grad_ca_accum, grad_cb_accum,
+            n_shots, ny, nx, shot_numel, grad_ey, grad_curl, step_ratio);
+      }
     } else if (grad_ey || grad_curl) {
       TIDE_DTYPE *const ey_store_1_t =
           ey_store_1 + store_offset;
       TIDE_DTYPE *const curl_store_1_t =
           curl_store_1 + store_offset;
-      coeff_grad<TIDE_DTYPE>(
-          lambda_ey, grad_ey ? ey_store_1_t : NULL,
-          grad_curl ? curl_store_1_t : NULL, grad_ca_accum, grad_cb_accum,
-          n_shots, ny, nx, shot_numel, grad_ey, grad_curl, step_ratio);
+      if (physical_snapshots) {
+        physical_grad<TIDE_DTYPE>(
+            lambda_ey, grad_ey ? ey_store_1_t : NULL,
+            grad_curl ? curl_store_1_t : NULL, cb, grad_ca_accum, grad_cb_accum,
+            n_shots, ny, nx, shot_numel, grad_ey, grad_curl, cb_batched, dt,
+            step_ratio);
+      } else {
+        coeff_grad<TIDE_DTYPE>(
+            lambda_ey, grad_ey ? ey_store_1_t : NULL,
+            grad_curl ? curl_store_1_t : NULL, grad_ca_accum, grad_cb_accum,
+            n_shots, ny, nx, shot_numel, grad_ey, grad_curl, step_ratio);
+      }
     }
+    backward_e_adj(adjoint_params, cb, lambda_ey, lambda_hx, lambda_hz,
+                   m_lambda_hx_z, m_lambda_hz_x, work_x, work_z);
+    backward_h_adj(adjoint_params, ca, cq, lambda_hx, lambda_hz, lambda_ey,
+                   m_lambda_ey_x, m_lambda_ey_z, work_x, work_z);
   }
 
   if (reduce_grad_ca) {
@@ -2196,22 +2210,14 @@ extern "C"
     }
   }
 
-  if (fp_ey != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_ey[shot]);
-    free(fp_ey);
-  }
-  if (fp_curl != NULL) {
-    for (int64_t shot = 0; shot < n_shots; ++shot)
-      fclose(fp_curl[shot]);
-    free(fp_curl);
-  }
 #ifdef _OPENMP
   if (n_threads > 0) {
     omp_set_num_threads(prev_threads);
   }
 #endif
 }
+
+#include "maxwell_tm_native_wrapper.inc"
 
 #undef EY
 #undef HX

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Generic, TypeVar
 
 import torch
@@ -17,6 +17,7 @@ from .results import (
     TMState,
     TangentResult,
 )
+from .tm2d_linearization import TM2DLinearizationContext, _tensor_fingerprint
 
 StateT = TypeVar("StateT", TMState, EM3DState)
 
@@ -68,10 +69,39 @@ class _LinearizedMaxwell(Generic[StateT]):
         self.targets = target_set
         self._primal: ForwardResult[StateT] | None = None
         self._closed = False
+        self._configuration = self._configuration_fingerprint()
+
+    def _configuration_fingerprint(self) -> tuple:
+        operator = self.operator
+        experiment = operator.experiment
+        discretization = operator.discretization
+        spacing = discretization.spacing
+        width = discretization.boundary.width
+        tensors = (
+            self.model.epsilon, self.model.sigma, self.model.mu,
+            experiment.source_amplitude,
+            experiment.acquisition.source_location,
+            experiment.acquisition.receiver_location,
+        )
+        return (
+            id(operator), id(operator.discretization), id(experiment),
+            id(operator.execution), id(operator.storage), id(self.storage),
+            spacing if isinstance(spacing, (int, float)) else tuple(spacing),
+            width if isinstance(width, int) else tuple(width),
+            operator.model_gradient_sampling_interval, self.targets,
+            id(self.model.dispersion),
+            *(_tensor_fingerprint(tensor) if tensor is not None else None
+              for tensor in tensors),
+        )
 
     def _validate_open(self) -> None:
         if self._closed:
             raise RuntimeError("The linearized Maxwell operator is closed.")
+        if self._configuration_fingerprint() != self._configuration:
+            raise RuntimeError(
+                "The model or operator changed after linearization; "
+                "create a new linearized operator."
+            )
 
     @property
     def primal(self) -> ForwardResult[StateT]:
@@ -173,7 +203,104 @@ class LinearizedMaxwellTM(_LinearizedMaxwell[TMState]):
         targets: Iterable[str] = ("epsilon", "sigma"),
     ) -> None:
         super().__init__(operator, model, storage=storage, targets=targets)
-        self.operator = operator
+        self._receiver_context: TM2DLinearizationContext | None = None
+
+    def _receiver_gn_hvp_batch(
+        self,
+        direction: EMDirection,
+        *,
+        observed_data: torch.Tensor,
+        loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        block_size: int,
+    ) -> EMGradient | None:
+        """Use the cached native GN adapter only when it preserves all options."""
+        self._validate_open()
+        if direction.mu is not None:
+            raise NotImplementedError("TM2D tangent propagation for mu is not available.")
+        if self.model.dispersion is not None:
+            raise NotImplementedError("TM2D tangent propagation for dispersion is not available.")
+        operator = self.operator
+        experiment = operator.experiment
+        # The cached adapter has no resampling/filtering controls. Let the
+        # structured JVP/VJP path preserve those settings instead.
+        if (
+            self.model.epsilon.ndim != 2
+            or self.model.epsilon.device.type != "cuda"
+            or "mu" in self.targets
+            or experiment.frequency_taper_fraction != 0
+            or experiment.time_padding_fraction != 0
+            or experiment.time_taper
+            or (
+                experiment.source_amplitude is not None
+                and experiment.source_amplitude.requires_grad
+            )
+        ):
+            return None
+        context = self._receiver_context
+        if context is not None and (
+            context.observed_data is not observed_data or context.misfit is not loss
+        ):
+            context.close()
+            self._receiver_context = context = None
+        if context is None:
+            from ..cfl import cfl_condition
+            from ..utils import C0
+
+            discretization = operator.discretization
+            max_velocity = discretization.max_velocity
+            if max_velocity is None:
+                max_velocity = float(
+                    (1.0 / torch.sqrt(self.model.epsilon * self.model.mu)).max().item()
+                ) * C0
+            _, step_ratio = cfl_condition(
+                discretization.spacing, discretization.dt, max_velocity,
+            )
+            # The low-level cached adapter expects an already stable time
+            # step. CFL resampling belongs to the generic structured path.
+            if step_ratio != 1:
+                return None
+            context = TM2DLinearizationContext(
+                self.model.epsilon, self.model.sigma, self.model.mu,
+                grid_spacing=discretization.spacing,
+                dt=discretization.dt,
+                source_amplitude=experiment.source_amplitude,
+                source_location=experiment.acquisition.source_location,
+                receiver_location=experiment.acquisition.receiver_location,
+                observed_data=observed_data,
+                misfit=loss,
+                stencil=discretization.stencil,
+                pml_width=discretization.boundary.width,
+                max_vel=max_velocity,
+                nt=experiment.nt,
+                model_gradient_sampling_interval=operator.model_gradient_sampling_interval,
+                linearize_source=(
+                    experiment.source_convention is SourceConvention.PHYSICAL_CURRENT
+                ),
+                hessian_mode="gauss_newton",
+                python_backend=operator.execution.legacy_backend_request,
+                fallback=operator.execution.fallback.value,
+                storage_mode=self.storage.mode.value,
+                storage_compression=self.storage.compression,
+                storage_bytes_limit_device=self.storage.bytes_limit_device,
+                n_threads=operator.execution.n_threads,
+            )
+            if not context.can_batch_directions:
+                context.close()
+                return None
+            self._receiver_context = context
+        epsilon, sigma = context.hvp_batch(
+            vepsilon=direction.epsilon, vsigma=direction.sigma, block_size=block_size,
+        )
+        return EMGradient(
+            epsilon=epsilon if "epsilon" in self.targets else None,
+            sigma=sigma if "sigma" in self.targets else None,
+        )
+
+    def close(self) -> None:
+        if self._receiver_context is not None:
+            self._receiver_context.close()
+            self._receiver_context = None
+        super().close()
 
     def _run_jvp(
         self, direction: EMDirection
@@ -183,6 +310,10 @@ class LinearizedMaxwellTM(_LinearizedMaxwell[TMState]):
         if direction.mu is not None:
             raise NotImplementedError(
                 "TM2D tangent propagation for mu is not available."
+            )
+        if self.model.dispersion is not None:
+            raise NotImplementedError(
+                "TM2D tangent propagation for dispersion is not available."
             )
         from .tm2d_born import borntm
 
@@ -214,10 +345,8 @@ class LinearizedMaxwellTM(_LinearizedMaxwell[TMState]):
             time_taper=experiment.time_taper,
             python_backend=execution.legacy_backend_request,
             storage_mode=self.storage.mode.value,
-            storage_path=self.storage.path,
             storage_compression=self.storage.compression,
             storage_bytes_limit_device=self.storage.bytes_limit_device,
-            storage_bytes_limit_host=self.storage.bytes_limit_host,
             n_threads=execution.n_threads,
             fallback=execution.fallback.value,
         )
@@ -243,7 +372,6 @@ class LinearizedMaxwell3D(_LinearizedMaxwell[EM3DState]):
         targets: Iterable[str] = ("epsilon", "sigma"),
     ) -> None:
         super().__init__(operator, model, storage=storage, targets=targets)
-        self.operator = operator
 
     def _run_jvp(
         self, direction: EMDirection
@@ -286,10 +414,8 @@ class LinearizedMaxwell3D(_LinearizedMaxwell[EM3DState]):
             time_taper=experiment.time_taper,
             python_backend=execution.legacy_backend_request,
             storage_mode=self.storage.mode.value,
-            storage_path=self.storage.path,
             storage_compression=self.storage.compression,
             storage_bytes_limit_device=self.storage.bytes_limit_device,
-            storage_bytes_limit_host=self.storage.bytes_limit_host,
             n_threads=execution.n_threads,
             fallback=execution.fallback.value,
         )

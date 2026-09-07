@@ -311,7 +311,6 @@ def born3d_python(
     dm_ex_y_0: torch.Tensor | None = None,
     dm_ey_x_0: torch.Tensor | None = None,
     nt: int | None = None,
-    parameterization: str = "epsilon_sigma",
     linearize_source: bool = True,
     source_component: str = "ey",
     receiver_component: str = "ey",
@@ -320,11 +319,6 @@ def born3d_python(
         raise RuntimeError("epsilon must be 3D for born3d_python")
     if sigma.shape != epsilon.shape or mu.shape != epsilon.shape:
         raise RuntimeError("sigma and mu must have the same shape as epsilon")
-    if parameterization not in {"epsilon_sigma", "ca_cb"}:
-        raise ValueError(
-            "parameterization must be 'epsilon_sigma' or 'ca_cb', "
-            f"got {parameterization!r}."
-        )
 
     device = epsilon.device
     dtype = epsilon.dtype
@@ -334,19 +328,19 @@ def born3d_python(
         source_location,
         shape=(model_nz, model_ny, model_nx),
         name="Source location",
-        check_lower_bound=False,
+        check_lower_bound=True,
     )
     _validate_location_bounds(
         receiver_location,
         shape=(model_nz, model_ny, model_nx),
         name="Receiver location",
-        check_lower_bound=False,
+        check_lower_bound=True,
     )
     _validate_location_bounds(
         bg_receiver_location,
         shape=(model_nz, model_ny, model_nx),
         name="Background receiver location",
-        check_lower_bound=False,
+        check_lower_bound=True,
     )
 
     grid_spacing_list = _normalize_grid_spacing_3d(grid_spacing)
@@ -402,51 +396,31 @@ def born3d_python(
     cb = material["cb"][None, :, :, :]
     cq = material["cq"][None, :, :, :]
 
-    if parameterization == "epsilon_sigma":
-        depsilon_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype)
-            if depsilon is None
-            else depsilon,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dsigma_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dca_padded, dcb_padded = linearize_material_coefficients(
-            epsilon_padded,
-            sigma_padded,
-            material["ca"],
-            material["cb"],
-            dt,
-            depsilon_r=depsilon_padded,
-            dsigma=dsigma_padded,
-        )
-    else:
-        dca_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dca is None else dca,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dcb_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dcb is None else dcb,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
+    depsilon_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if depsilon is None else depsilon,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
+    )
+    dsigma_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
+    )
+    dca_padded, dcb_padded = linearize_material_coefficients(
+        epsilon_padded,
+        sigma_padded,
+        material["ca"],
+        material["cb"],
+        dt,
+        depsilon_r=depsilon_padded,
+        dsigma=dsigma_padded,
+    )
 
     dca_b = dca_padded[None, :, :, :]
     dcb_b = dcb_padded[None, :, :, :]

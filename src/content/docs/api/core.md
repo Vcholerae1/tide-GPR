@@ -93,7 +93,7 @@ The matrix is the executable source of truth. The [rendered capability table](/t
 | `BackendPreference` | `AUTO`, `REFERENCE`, `NATIVE` |
 | `FallbackPolicy` | `REFERENCE`, `ERROR` |
 | `GradientTarget` | `EPSILON`, `SIGMA`, `MU`, `PERTURBATION`, `SOURCE`, `STATE` |
-| `StorageMode` | `AUTO`, `DEVICE`, `CPU`, `DISK`, `NONE` |
+| `StorageMode` | `AUTO`, `DEVICE`, `NONE` |
 
 `SimulationPlan`, `BackendDecision`, `BackendCapability`, and `BackendCapabilities` are immutable value objects. Treat them as diagnostic records, not mutable runtime configuration.
 

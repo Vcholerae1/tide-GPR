@@ -54,13 +54,10 @@ def _resolve_tm2d_execution_policy(
     epsilon: torch.Tensor,
     sigma: torch.Tensor,
     mu: torch.Tensor,
-    python_backend: Literal["eager", "jit", "compile"] | bool,
+    python_backend: bool | str,
     storage_mode: str,
-    storage_path: str,
     storage_compression: bool | str,
     storage_bytes_limit_device: int | None,
-    storage_bytes_limit_host: int | None,
-    storage_chunk_steps: int,
     n_threads: int | None,
     fallback: str,
     has_callbacks: bool,
@@ -77,11 +74,8 @@ def _resolve_tm2d_execution_policy(
         sigma=sigma,
         mu=mu,
         storage_mode=storage_mode,
-        storage_path=storage_path,
         storage_compression=storage_compression,
         storage_bytes_limit_device=storage_bytes_limit_device,
-        storage_bytes_limit_host=storage_bytes_limit_host,
-        storage_chunk_steps=storage_chunk_steps,
         n_threads=n_threads,
         fallback=fallback,
         has_callbacks=has_callbacks,
@@ -123,7 +117,7 @@ def maxwelltm_hvp(
     linearize_source: bool = True,
     hessian_mode: Literal["full", "gauss_newton"] = "full",
     python_backend: bool = False,
-    storage_mode: Literal["device", "cpu", "disk"] = "device",
+    storage_mode: Literal["device"] = "device",
     storage_compression: bool | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply a receiver-space Hessian to a model direction.
@@ -151,11 +145,8 @@ def maxwelltm_hvp(
         raise ValueError(
             f"hessian_mode must be 'full' or 'gauss_newton', but got {hessian_mode!r}."
         )
-    if storage_mode not in {"device", "cpu", "disk"}:
-        raise ValueError(
-            "storage_mode must be 'device', 'cpu', or 'disk', "
-            f"but got {storage_mode!r}."
-        )
+    if storage_mode != "device":
+        raise ValueError(f"storage_mode must be 'device', but got {storage_mode!r}.")
     if epsilon.ndim != 2:
         raise NotImplementedError("maxwelltm_hvp currently supports a single 2D model.")
     if sigma.shape != epsilon.shape or mu.shape != epsilon.shape:
@@ -283,13 +274,10 @@ def maxwelltm(
     forward_callback: Callback | None = None,
     backward_callback: Callback | None = None,
     callback_frequency: int = 1,
-    python_backend: Literal["eager", "jit", "compile"] | bool = False,
-    storage_mode: Literal["device", "cpu", "disk", "none", "auto"] = "device",
-    storage_path: str = ".",
+    python_backend: bool | str = False,
+    storage_mode: Literal["device", "none", "auto"] = "device",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
-    storage_chunk_steps: int = 0,
     n_threads: int | None = None,
     dispersion: DebyeDispersion | None = None,
     fallback: Literal["reference", "error"] = "reference",
@@ -350,11 +338,8 @@ def maxwelltm(
         mu=mu,
         python_backend=python_backend,
         storage_mode=storage_mode,
-        storage_path=storage_path,
         storage_compression=storage_compression,
         storage_bytes_limit_device=storage_bytes_limit_device,
-        storage_bytes_limit_host=storage_bytes_limit_host,
-        storage_chunk_steps=storage_chunk_steps,
         n_threads=n_threads,
         fallback=fallback,
         has_callbacks=forward_callback is not None or backward_callback is not None,
@@ -390,13 +375,13 @@ def maxwelltm(
         source_location,
         shape=(epsilon.shape[-2], epsilon.shape[-1]),
         name="Source location",
-        check_lower_bound=False,
+        check_lower_bound=True,
     )
     _validate_location_bounds(
         receiver_location,
         shape=(epsilon.shape[-2], epsilon.shape[-1]),
         name="Receiver location",
-        check_lower_bound=False,
+        check_lower_bound=True,
     )
     _validate_positive_int("callback_frequency", callback_frequency)
     _validate_dispersion_time_step(dispersion, dt=dt)
@@ -562,11 +547,8 @@ def maxwelltm(
                 None,
                 callback_frequency,
                 storage_mode,
-                storage_path,
                 storage_compression,
                 storage_bytes_limit_device,
-                storage_bytes_limit_host,
-                storage_chunk_steps,
                 n_threads,
                 dispersion,
                 validate_material_inputs=False,
@@ -690,11 +672,8 @@ def maxwelltm(
         backward_callback_wrapped,
         callback_frequency,
         storage_mode,
-        storage_path,
         storage_compression,
         storage_bytes_limit_device,
-        storage_bytes_limit_host,
-        storage_chunk_steps,
         n_threads,
         dispersion,
         fallback=fallback,

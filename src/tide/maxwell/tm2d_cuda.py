@@ -8,6 +8,18 @@ from .. import staggered
 from ..callbacks import Callback, CallbackState
 from ..dispersion import DebyeDispersion
 from ..grid_utils import _normalize_grid_spacing_2d, _normalize_pml_width_2d
+from ..native_execution import (
+    NativeDimension,
+    NativeExecutionPlan,
+    NativeOperation,
+    NativePlanFlag,
+    TM2DBuffer,
+    make_native_buffer_set,
+    make_native_workspace,
+    make_plan_config,
+    native_prepare_material,
+    native_prepare_source,
+)
 from ..padding import create_or_pad, zero_interior
 from ..storage import _resolve_storage_compression
 from ..utils import C0, EP0, compile_material_coefficients
@@ -20,7 +32,6 @@ from .tm2d_autograd import MaxwellTMForwardFunc
 from .tm2d_helpers import (
     _init_tm_wavefield,
     _physical_tm2d_callback_wavefields,
-    _prepare_tm2d_source_injection,
     _unscale_tm2d_outputs,
 )
 from .tm2d_python import maxwell_python
@@ -55,17 +66,13 @@ def maxwell_c_cuda(
     backward_callback: Callback | None,
     callback_frequency: int,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
-    storage_chunk_steps: int = 0,
     n_threads: int | None = None,
     dispersion: DebyeDispersion | None = None,
     fallback: str = "reference",
 ):
     """Performs Maxwell propagation using the native C/CUDA backend."""
-    from .. import backend_utils
 
     if epsilon.ndim not in {2, 3}:
         raise RuntimeError("epsilon must be 2D or batched 3D")
@@ -123,6 +130,11 @@ def maxwell_c_cuda(
 
     if max_vel is None:
         max_vel = float((1.0 / torch.sqrt(epsilon * mu)).max().item()) * C0
+    model_requires_grad = epsilon.requires_grad or sigma.requires_grad
+    source_requires_grad = bool(
+        source_amplitude is not None and source_amplitude.requires_grad
+    )
+    autograd_required = model_requires_grad or source_requires_grad
 
     scale_ctx: dict[str, Any] | None = None
     pml_dt = dt
@@ -160,33 +172,70 @@ def maxwell_c_cuda(
         device=device,
         dtype=dtype,
     )
-    material = compile_material_coefficients(
-        epsilon_padded,
-        sigma_padded,
-        mu_padded,
-        dt,
-        dispersion=dispersion_padded,
-    )
-    ca = (
-        material["ca"].contiguous()
-        if model_batched
-        else material["ca"][None, :, :].contiguous()
-    )
-    cb = (
-        material["cb"].contiguous()
-        if model_batched
-        else material["cb"][None, :, :].contiguous()
-    )
-    cq = (
-        material["cq"].contiguous()
-        if model_batched
-        else material["cq"][None, :, :].contiguous()
-    )
-    ca_phys = ca
-    cb_phys = cb
-    cq_phys = cq
-    has_dispersion = bool(material["has_dispersion"])
-    debye = material.get("debye")
+    if dispersion_padded is not None:
+        material = compile_material_coefficients(
+            epsilon_padded,
+            sigma_padded,
+            mu_padded,
+            dt,
+            dispersion=dispersion_padded,
+        )
+        ca = (
+            material["ca"].contiguous()
+            if model_batched
+            else material["ca"][None, :, :].contiguous()
+        )
+        cb = (
+            material["cb"].contiguous()
+            if model_batched
+            else material["cb"][None, :, :].contiguous()
+        )
+        cq = (
+            material["cq"].contiguous()
+            if model_batched
+            else material["cq"][None, :, :].contiguous()
+        )
+        compute_stream_handle, material_stream_keepalive = _make_compute_stream(
+            backend_device
+        )
+        has_dispersion = True
+        debye = material["debye"]
+    elif autograd_required:
+        ca = torch.empty(0, device=device, dtype=dtype)
+        cb = torch.empty(0, device=device, dtype=dtype)
+        cq = torch.empty(0, device=device, dtype=dtype)
+        has_dispersion = False
+        debye = None
+    else:
+        epsilon_native = (
+            epsilon_padded if model_batched else epsilon_padded.unsqueeze(0)
+        ).contiguous()
+        sigma_native = (
+            sigma_padded if model_batched else sigma_padded.unsqueeze(0)
+        ).contiguous()
+        mu_native = (
+            mu_padded if model_batched else mu_padded.unsqueeze(0)
+        ).contiguous()
+        ca = torch.empty_like(epsilon_native)
+        cb = torch.empty_like(epsilon_native)
+        cq = torch.empty_like(epsilon_native)
+        compute_stream_handle, material_stream_keepalive = _make_compute_stream(
+            backend_device
+        )
+        native_prepare_material(
+            dimension=NativeDimension.TM2D,
+            stencil=stencil,
+            epsilon=epsilon_native,
+            sigma=sigma_native,
+            mu=mu_native,
+            ca=ca,
+            cb=cb,
+            cq=cq,
+            dt=dt,
+            stream=compute_stream_handle,
+        )
+        has_dispersion = False
+        debye = None
 
     flat_model_shape = padded_ny * padded_nx
     if source_location is not None and source_location.numel() > 0:
@@ -208,23 +257,30 @@ def maxwell_c_cuda(
         n_receivers = 0
 
     source_coeff = -1.0 / (dx * dy)
-    cb_at_src: torch.Tensor | None = None
-    if n_sources > 0:
-        if model_batched:
-            cb_flat = cb_phys.reshape(n_shots, flat_model_shape)
+    if n_sources > 0 and source_amplitude is not None and source_amplitude.numel() > 0:
+        source_values = source_amplitude.permute(2, 0, 1).contiguous().reshape(-1)
+        if autograd_required:
+            source_injection = torch.empty(0, device=device, dtype=dtype)
         else:
-            cb_flat = cb_phys.expand(n_shots, -1, -1).reshape(n_shots, flat_model_shape)
-        cb_at_src = cb_flat.gather(1, sources_i)
-
-    source_injection, _ = _prepare_tm2d_source_injection(
-        source_amplitude=source_amplitude,
-        cb_at_src=cb_at_src,
-        source_coeff=source_coeff,
-        dtype=dtype,
-        n_shots=n_shots,
-        n_sources=n_sources,
-        nt_steps=nt_steps,
-    )
+            source_injection = torch.empty_like(source_values)
+            native_prepare_source(
+                dimension=NativeDimension.TM2D,
+                stencil=stencil,
+                source=source_values,
+                cb=cb,
+                source_index=sources_i,
+                source_term=source_injection,
+                source_scale=source_coeff,
+                nt=nt_steps,
+                n_shots=n_shots,
+                n_sources_per_shot=n_sources,
+                model_numel=flat_model_shape,
+                cb_batched=model_batched,
+                stream=compute_stream_handle,
+            )
+    else:
+        source_values = torch.empty(0, device=device, dtype=dtype)
+        source_injection = torch.empty(0, device=device, dtype=dtype)
     size_with_batch = (n_shots, padded_ny, padded_nx)
     field_dtype = dtype
     state_shot_scale = None
@@ -352,11 +408,6 @@ def maxwell_c_cuda(
     pml_x0 = fd_pad_list[2] + pml_width_list[2]
     pml_x1 = padded_nx - fd_pad_list[3] - pml_width_list[3]
 
-    model_requires_grad = epsilon.requires_grad or sigma.requires_grad
-    source_requires_grad = bool(
-        source_amplitude is not None and source_amplitude.requires_grad
-    )
-    autograd_required = model_requires_grad or source_requires_grad
     if has_dispersion and (autograd_required or (save_snapshots is True)):
         if fallback == "error":
             raise NotImplementedError(
@@ -398,11 +449,8 @@ def maxwell_c_cuda(
             backward_callback,
             callback_frequency,
             storage_mode,
-            storage_path,
             storage_compression,
             storage_bytes_limit_device,
-            storage_bytes_limit_host,
-            storage_chunk_steps,
             n_threads,
             dispersion,
             validate_material_inputs=False,
@@ -431,13 +479,11 @@ def maxwell_c_cuda(
         )
 
     storage_mode_str = storage_mode.lower()
-    if storage_mode_str not in {"device", "cpu", "disk", "none", "auto"}:
+    if storage_mode_str not in {"device", "none", "auto"}:
         raise ValueError(
-            "storage_mode must be 'device', 'cpu', 'disk', 'none', or 'auto', "
+            "storage_mode must be 'device', 'none', or 'auto', "
             f"but got {storage_mode!r}"
         )
-    if device.type == "cpu" and storage_mode_str == "cpu":
-        storage_mode_str = "device"
 
     needs_storage = do_save_snapshots and model_requires_grad
     effective_storage_mode_str = storage_mode_str
@@ -457,37 +503,21 @@ def maxwell_c_cuda(
                 nt_steps + gradient_sampling_interval - 1
             ) // gradient_sampling_interval
             total_bytes = n_stored * n_shots * shot_bytes_uncomp * 2
-
-            limit_device = (
-                storage_bytes_limit_device
-                if storage_bytes_limit_device is not None
-                else float("inf")
-            )
-            limit_host = (
-                storage_bytes_limit_host
-                if storage_bytes_limit_host is not None
-                else float("inf")
-            )
-            if device.type == "cuda" and total_bytes <= limit_device:
-                effective_storage_mode_str = "device"
-            elif total_bytes <= limit_host:
-                effective_storage_mode_str = "cpu"
-            else:
-                effective_storage_mode_str = "disk"
-
-            warnings.warn(
-                f"storage_mode='auto' selected storage_mode='{effective_storage_mode_str}' "
-                f"for estimated storage size {total_bytes / 1e9:.2f} GB.",
-                RuntimeWarning,
-            )
+            if (
+                storage_bytes_limit_device is not None
+                and total_bytes > storage_bytes_limit_device
+            ):
+                raise MemoryError(
+                    "Device snapshot storage requires "
+                    f"{total_bytes} bytes, exceeding storage_bytes_limit_device="
+                    f"{storage_bytes_limit_device}."
+                )
+            effective_storage_mode_str = "device"
 
     callback_models = {
         "epsilon": epsilon_padded,
         "sigma": sigma_padded,
         "mu": mu_padded,
-        "ca": ca_phys,
-        "cb": cb_phys,
-        "cq": cq_phys,
     }
     if dispersion is not None:
         callback_models["dispersion"] = dispersion
@@ -496,11 +526,20 @@ def maxwell_c_cuda(
         not model_requires_grad or do_save_snapshots
     )
     if use_custom_autograd:
+        epsilon_native = (
+            epsilon_padded if model_batched else epsilon_padded.unsqueeze(0)
+        ).contiguous()
+        sigma_native = (
+            sigma_padded if model_batched else sigma_padded.unsqueeze(0)
+        ).contiguous()
+        mu_native = (
+            mu_padded if model_batched else mu_padded.unsqueeze(0)
+        ).contiguous()
         result = MaxwellTMForwardFunc.apply(
-            ca,
-            cb,
-            cq,
-            f,
+            epsilon_native,
+            sigma_native,
+            mu_native,
+            source_values,
             ay_flat,
             by_flat,
             ay_h_flat,
@@ -542,7 +581,6 @@ def maxwell_c_cuda(
             scale_ctx,
             effective_storage_mode_str,
             storage_format,
-            storage_path,
             storage_compression,
             Ey,
             Hx,
@@ -629,24 +667,6 @@ def maxwell_c_cuda(
             )
         return result
 
-    try:
-        forward_func = backend_utils.get_backend_function(
-            "maxwell_tm",
-            "forward",
-            stencil,
-            dtype,
-            backend_device,
-            variant="",
-        )
-    except AttributeError as exc:
-        raise RuntimeError(
-            f"C/CUDA backend function not available for accuracy={stencil}, "
-            f"dtype={dtype}, device={device}. Error: {exc}"
-        ) from exc
-
-    device_idx = (
-        device.index if device.type == "cuda" and device.index is not None else 0
-    )
     if n_receivers > 0:
         receiver_amplitudes = torch.zeros(
             nt_steps,
@@ -682,65 +702,76 @@ def maxwell_c_cuda(
         nt_steps if forward_callback is None else callback_frequency
     )
     compute_stream_handle, _keepalive = _make_compute_stream(device)
+    flags = NativePlanFlag(0)
+    if model_batched:
+        flags |= (
+            NativePlanFlag.CA_BATCHED
+            | NativePlanFlag.CB_BATCHED
+            | NativePlanFlag.CQ_BATCHED
+        )
+    if has_dispersion:
+        flags |= NativePlanFlag.HAS_DISPERSION
+    native_buffers = make_native_buffer_set(
+        {
+            TM2DBuffer.CA: ca,
+            TM2DBuffer.CB: cb,
+            TM2DBuffer.CQ: cq,
+            TM2DBuffer.SOURCE: f,
+            TM2DBuffer.EY: Ey,
+            TM2DBuffer.HX: Hx,
+            TM2DBuffer.HZ: Hz,
+            TM2DBuffer.MEMORY_EY_X: m_Ey_x,
+            TM2DBuffer.MEMORY_EY_Z: m_Ey_z,
+            TM2DBuffer.MEMORY_HX_Z: m_Hx_z,
+            TM2DBuffer.MEMORY_HZ_X: m_Hz_x,
+            TM2DBuffer.DEBYE_A: debye_a,
+            TM2DBuffer.DEBYE_B: debye_b,
+            TM2DBuffer.DEBYE_CP: debye_cp,
+            TM2DBuffer.POLARIZATION: polarization,
+            TM2DBuffer.EY_PREVIOUS: ey_prev,
+            TM2DBuffer.RECEIVER: receiver_amplitudes,
+            TM2DBuffer.CPML_AY: ay_flat,
+            TM2DBuffer.CPML_BY: by_flat,
+            TM2DBuffer.CPML_AYH: ay_h_flat,
+            TM2DBuffer.CPML_BYH: by_h_flat,
+            TM2DBuffer.CPML_AX: ax_flat,
+            TM2DBuffer.CPML_BX: bx_flat,
+            TM2DBuffer.CPML_AXH: ax_h_flat,
+            TM2DBuffer.CPML_BXH: bx_h_flat,
+            TM2DBuffer.CPML_KY: ky_flat,
+            TM2DBuffer.CPML_KYH: ky_h_flat,
+            TM2DBuffer.CPML_KX: kx_flat,
+            TM2DBuffer.CPML_KXH: kx_h_flat,
+            TM2DBuffer.SOURCE_INDEX: sources_i,
+            TM2DBuffer.RECEIVER_INDEX: receivers_i,
+        }
+    )
+    native_workspace = make_native_workspace({}, stream=compute_stream_handle)
 
     for step in range(0, nt_steps, effective_callback_freq):
         step_nt = min(nt_steps - step, effective_callback_freq)
-        forward_func(
-            backend_utils.tensor_to_ptr(ca),
-            backend_utils.tensor_to_ptr(cb),
-            backend_utils.tensor_to_ptr(cq),
-            backend_utils.tensor_to_ptr(f),
-            backend_utils.tensor_to_ptr(Ey),
-            backend_utils.tensor_to_ptr(Hx),
-            backend_utils.tensor_to_ptr(Hz),
-            backend_utils.tensor_to_ptr(m_Ey_x),
-            backend_utils.tensor_to_ptr(m_Ey_z),
-            backend_utils.tensor_to_ptr(m_Hx_z),
-            backend_utils.tensor_to_ptr(m_Hz_x),
-            backend_utils.tensor_to_ptr(debye_a),
-            backend_utils.tensor_to_ptr(debye_b),
-            backend_utils.tensor_to_ptr(debye_cp),
-            backend_utils.tensor_to_ptr(polarization),
-            backend_utils.tensor_to_ptr(ey_prev),
-            backend_utils.tensor_to_ptr(receiver_amplitudes),
-            n_poles,
-            backend_utils.tensor_to_ptr(ay_flat),
-            backend_utils.tensor_to_ptr(by_flat),
-            backend_utils.tensor_to_ptr(ay_h_flat),
-            backend_utils.tensor_to_ptr(by_h_flat),
-            backend_utils.tensor_to_ptr(ax_flat),
-            backend_utils.tensor_to_ptr(bx_flat),
-            backend_utils.tensor_to_ptr(ax_h_flat),
-            backend_utils.tensor_to_ptr(bx_h_flat),
-            backend_utils.tensor_to_ptr(ky_flat),
-            backend_utils.tensor_to_ptr(ky_h_flat),
-            backend_utils.tensor_to_ptr(kx_flat),
-            backend_utils.tensor_to_ptr(kx_h_flat),
-            backend_utils.tensor_to_ptr(sources_i),
-            backend_utils.tensor_to_ptr(receivers_i),
-            1.0 / dy,
-            1.0 / dx,
-            dt,
-            step_nt,
-            n_shots,
-            padded_ny,
-            padded_nx,
-            n_sources,
-            n_receivers,
-            gradient_sampling_interval,
-            has_dispersion,
-            model_batched,
-            model_batched,
-            model_batched,
-            step,
-            pml_y0,
-            pml_x0,
-            pml_y1,
-            pml_x1,
-            n_threads_val,
-            device_idx,
-            compute_stream_handle,
+        config = make_plan_config(
+            dimension=NativeDimension.TM2D,
+            operation=NativeOperation.FORWARD,
+            device=backend_device,
+            dtype=dtype,
+            stencil=stencil,
+            nt=step_nt,
+            n_shots=n_shots,
+            spatial_shape=(padded_ny, padded_nx),
+            n_sources_per_shot=n_sources,
+            n_receivers_per_shot=n_receivers,
+            step_ratio=gradient_sampling_interval,
+            start_t=step,
+            pml=(pml_y0, pml_x0, pml_y1, pml_x1),
+            reciprocal_spacing=(1.0 / dy, 1.0 / dx),
+            dt=dt,
+            flags=flags,
+            n_poles=n_poles,
+            n_threads=n_threads_val,
         )
+        with NativeExecutionPlan(config) as plan:
+            plan.execute_forward(native_buffers, workspace=native_workspace)
 
         if forward_callback is not None:
             callback_wavefields = _physical_tm2d_callback_wavefields(

@@ -1,9 +1,9 @@
 ---
 title: "Storage and Gradient Snapshots"
-description: "Choose where derivative snapshots live and understand the memory, I/O, and precision trade-offs."
+description: "Plan device-resident derivative snapshots and their precision trade-offs."
 ---
 
-Reverse-mode differentiation needs information from the forward trajectory. TIDE stores selected forward-time states so the adjoint pass can correlate them with reverse fields and accumulate material gradients. `StorageOptions` controls where those snapshots live, how they are represented, and when capacity limits trigger another placement choice.
+Reverse-mode differentiation needs information from the forward trajectory. TIDE stores selected forward-time states on the compute device so the adjoint pass can correlate them with reverse fields and accumulate material gradients. `StorageOptions` controls whether snapshots are retained, how they are represented, and whether a configured device-capacity limit permits the call.
 
 ## Why storage matters
 
@@ -13,26 +13,22 @@ The receiver data shape is therefore not a useful estimate of gradient memory.
 
 ## Storage modes
 
-| Mode | Snapshot location | Strength | Cost |
-| --- | --- | --- | --- |
-| `device` | Compute device | Lowest access latency | Highest VRAM use |
-| `cpu` | Host memory | Releases VRAM | Device-host transfer and host capacity |
-| `disk` | Files below `path` | Handles larger states | Filesystem bandwidth and latency |
-| `none` | No snapshot allocation | Minimal storage | Invalid for operations that require stored states |
-| `auto` | Selected from byte limits | Portable policy | Requires realistic capacity limits |
+| Mode | Behavior | Use |
+| --- | --- | --- |
+| `device` | Keep snapshots on the compute device | Lowest access latency |
+| `none` | Do not allocate snapshots | Forward-only work or compatible reference paths |
+| `auto` | Use `device` when the capacity limit permits it | Guard device memory explicitly |
 
-Start with `device` for a small gradient run. Move to `cpu` when VRAM is the limit. Use `disk` only on fast local storage and measure end-to-end runtime. Network filesystems can turn every reverse pass into an I/O bottleneck.
+CPU and disk snapshot modes are not supported. TIDE does not silently spill
+snapshots away from the compute device.
 
 ## Configuring storage
 
 ```python
 storage = tide.StorageOptions(
     mode=tide.StorageMode.AUTO,
-    path="./tide-storage",
     compression="bf16",
     bytes_limit_device=6 * 1024**3,
-    bytes_limit_host=32 * 1024**3,
-    chunk_steps=0,
 )
 
 operator = tide.MaxwellTM(
@@ -42,11 +38,21 @@ operator = tide.MaxwellTM(
 )
 ```
 
-Capacity limits should leave headroom for material tensors, live wavefields, receiver data, gradients, optimizer state, CUDA context, and unrelated processes. Do not set the device limit equal to total advertised VRAM.
+Capacity limits should leave headroom for material tensors, live wavefields,
+receiver data, gradients, optimizer state, CUDA context, and unrelated
+processes. `auto` raises `MemoryError` when the required snapshot capacity
+exceeds `bytes_limit_device`; it never falls back to host memory or disk. Do not
+set the device limit equal to total advertised VRAM.
 
 ## Compression
 
 `compression="bf16"` stores eligible float32 snapshots in bfloat16 while propagation and model tensors remain float32. This reduces storage volume and transfer traffic, but quantizes stored states.
+
+For non-dispersive native Maxwell VJPs, TIDE stores already-combined
+physical-parameter statistics rather than coefficient-space gradients. Snapshot
+storage is allocated only for the requested material parameters, so requesting
+additional material gradients increases capacity proportionally to the state
+components needed by those gradients.
 
 Validate compression on the quantity the workflow uses:
 
@@ -61,29 +67,19 @@ A visually similar gradient can still change line-search behavior.
 
 `model_gradient_sampling_interval` reduces the cadence used for model-gradient accumulation. It is separate from storage mode and compression. Increasing the interval can reduce stored time levels and correlation work, but it changes the derivative approximation. Establish an acceptable interval against the default value of 1.
 
-## Disk lifecycle
-
-Disk-backed allocations use isolated temporary paths and are released when their owner closes. Derivative sessions should therefore use a context manager:
-
-```python
-with operator.linearize(model, storage=storage) as linearized:
-    gradient = linearized.vjp(receiver_cotangent)
-```
-
-The context prevents temporary files and host buffers from surviving longer than intended. Place `storage.path` on a filesystem with enough free space and predictable cleanup semantics.
 
 ## Shot batching and storage
 
-Reducing shot batch size lowers simultaneous wavefield and snapshot demand, often more predictably than switching storage modes. The total computation remains similar, while peak memory falls. Gradient accumulation must preserve the desired dataset normalization across batches.
+Reducing shot batch size lowers simultaneous wavefield and snapshot demand. The total computation remains similar, while peak memory falls. Gradient accumulation must preserve the desired dataset normalization across batches.
 
 A useful tuning order is:
 
 1. Measure one shot with `device` storage.
 2. Increase batch size until memory or throughput stops improving.
 3. If one shot does not fit, try BF16 snapshots.
-4. Then try host storage.
-5. Use disk after verifying local I/O bandwidth.
-6. Increase gradient sampling interval only after a derivative comparison.
+4. Increase gradient sampling interval only after a derivative comparison.
+5. If snapshots still do not fit, reduce the spatial problem or use an
+   explicitly supported recomputation/reference strategy.
 
 ## Diagnosing storage failures
 
@@ -93,14 +89,11 @@ Model, optimizer state, or batch size is already too large. Snapshot placement c
 
 ### Device out of memory during forward
 
-Reduce shot or model batch size, lower stored-state demand, or choose host or automatic placement.
+Reduce shot or model batch size, enable BF16 snapshots, or increase the configured device limit when capacity is available.
 
 ### Reverse pass is much slower than forward
 
-Host transfer, disk I/O, compression conversion, or sparse access to stored chunks may dominate. Profile the full forward-backward operation.
+Compression conversion or sparse access to stored snapshots may dominate.
+Profile the full forward-backward operation.
 
-### Disk usage remains after an exception
-
-Keep derivative sessions inside `with` blocks and use a dedicated storage directory that can be inspected safely after failed runs.
-
-See [configuration](/tide-GPR/guides/configuration/) for all storage fields and [performance](/tide-GPR/guides/performance/) for measurement strategy.
+See [configuration](/tide-GPR/guides/configuration/) for storage fields and [performance](/tide-GPR/guides/performance/) for measurement strategy.

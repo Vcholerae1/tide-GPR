@@ -5,7 +5,6 @@ import tide
 import torch
 from dataclasses import replace
 from numerical_utils import make_maxwell3d_example, make_tm2d_example, MaxwellExample
-from tide import backend_utils
 from tide.core import (
     BackendCapabilities,
     BackendCapability,
@@ -20,6 +19,7 @@ from tide.core import (
 )
 from tide.core.backends import backend_capabilities
 from tide.maxwell.dispatch import compile_execution_policy
+from tide.native_execution import NativeDimension
 
 # --- test_edge_cases.py ---
 
@@ -321,6 +321,22 @@ def test_receiver_objective_composes_gauss_newton_hvp() -> None:
     assert result.sigma is expected.sigma is None
 
 
+def test_hvp_batch_rejects_changed_linearization_and_closed_operator() -> None:
+    case = _tm_case()
+    operator = _tm_operator(case)
+    linearized = operator.linearize(_model(case))
+    observed = torch.zeros_like(linearized.primal.receiver_data)
+    objective = tide.workflow.ReceiverObjective(observed)
+    direction = tide.EMDirection(epsilon=torch.ones_like(case.epsilon).unsqueeze(0))
+    with torch.no_grad():
+        case.epsilon.add_(0.1)
+    with pytest.raises(RuntimeError, match="changed after linearization"):
+        objective.hvp_batch(linearized, direction)
+    linearized.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        objective.hvp_batch(linearized, direction)
+
+
 def test_maxwell3d_returns_named_result_matching_reference_kernel() -> None:
     case = make_maxwell3d_example(
         shape=(6, 7, 8),
@@ -354,6 +370,86 @@ def test_maxwell3d_returns_named_result_matching_reference_kernel() -> None:
     torch.testing.assert_close(actual.receiver_data, expected[-1])
     torch.testing.assert_close(actual.final_state.Ey, expected[1])
     assert isinstance(actual.final_state, tide.EM3DState)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dimension", ["tm2d", "em3d"])
+def test_explicit_native_forward_and_jvp(dimension: str) -> None:
+    from tide import backend_utils
+
+    if not torch.cuda.is_available() or not backend_utils.is_backend_available():
+        pytest.skip("Native CUDA backend required.")
+    if dimension == "tm2d":
+        case = _tm_case()
+        operator_type = tide.MaxwellTM
+    else:
+        case = make_maxwell3d_example(
+            shape=(6, 7, 8),
+            nt=20,
+            grid_spacing=0.02,
+            dt=2e-11,
+            frequency=100e6,
+            source_location=(2, 3, 2),
+            receiver_locations=((2, 3, 4),),
+            pml_width=2,
+            python_backend=True,
+        )
+        operator_type = tide.Maxwell3D
+    model = tide.EMModel(case.epsilon.cuda(), case.sigma.cuda(), case.mu.cuda())
+    source = torch.zeros_like(case.source_amplitude, device="cuda")
+    source[..., 0] = 1.0
+    experiment = tide.Experiment(
+        tide.Acquisition(case.source_location.cuda(), case.receiver_location.cuda()),
+        source,
+    )
+    discretization = tide.Discretization(
+        case.grid_spacing, case.dt, boundary=tide.CPML(case.pml_width)
+    )
+    native = operator_type(
+        discretization,
+        experiment,
+        execution=tide.ExecutionOptions(
+            backend=BackendPreference.NATIVE, fallback=FallbackPolicy.ERROR
+        ),
+    )
+    reference = operator_type(
+        discretization,
+        experiment,
+        execution=tide.ExecutionOptions(backend=BackendPreference.REFERENCE),
+    )
+    torch.testing.assert_close(
+        native.forward(model).receiver_data,
+        reference.forward(model).receiver_data,
+        rtol=2e-5,
+        atol=1e-7,
+    )
+    direction = tide.EMDirection(epsilon=torch.full_like(model.epsilon, 0.05))
+    with native.linearize(model) as native_lin, reference.linearize(model) as ref_lin:
+        torch.testing.assert_close(
+            native_lin.jvp(direction).receiver_data,
+            ref_lin.jvp(direction).receiver_data,
+            rtol=2e-5,
+            atol=1e-7,
+        )
+
+
+def test_explicit_native_does_not_fallback_when_library_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tide import backend_utils
+
+    monkeypatch.setattr(backend_utils, "is_backend_available", lambda: False)
+    case = _tm_case()
+    reference = _tm_operator(case)
+    native = tide.MaxwellTM(
+        reference.discretization,
+        reference.experiment,
+        execution=tide.ExecutionOptions(
+            backend=BackendPreference.NATIVE, fallback=FallbackPolicy.REFERENCE
+        ),
+    )
+    with pytest.raises(RuntimeError, match="native backend library is unavailable"):
+        native.forward(_model(case))
 
 
 # --- test_maxwell3d_api.py ---
@@ -425,6 +521,90 @@ def test_maxwell3d_location_bounds():
         example.run(source_location=bad_source)
 
 
+@pytest.mark.parametrize("born", [False, True])
+@pytest.mark.parametrize("location_kind", ["source", "receiver"])
+def test_tm2d_rejects_negative_locations(born: bool, location_kind: str) -> None:
+    example = _tm_case()
+    location = getattr(example, f"{location_kind}_location").clone()
+    location[0, 0, 0] = -1
+    kwargs = {f"{location_kind}_location": location}
+    if born:
+        kwargs["depsilon"] = torch.zeros_like(example.epsilon)
+        run = example.run_born
+    else:
+        run = example.run
+    with pytest.raises(RuntimeError):
+        run(**kwargs)
+
+
+@pytest.mark.parametrize("born", [False, True])
+@pytest.mark.parametrize("location_kind", ["source", "receiver"])
+def test_maxwell3d_rejects_negative_locations(born: bool, location_kind: str) -> None:
+    example = _example(torch.device("cpu"))
+    location = getattr(example, f"{location_kind}_location").clone()
+    location[0, 0, 0] = -1
+    kwargs = {f"{location_kind}_location": location}
+    if born:
+        kwargs["depsilon"] = torch.zeros_like(example.epsilon)
+        run = example.run_born
+    else:
+        run = example.run
+    with pytest.raises(RuntimeError):
+        run(**kwargs)
+
+
+@pytest.mark.parametrize("dimension", ["tm2d", "em3d"])
+def test_maxwell_rejects_source_dtype_mismatch(dimension: str) -> None:
+    example = _tm_case() if dimension == "tm2d" else _example(torch.device("cpu"))
+    source_amplitude = example.source_amplitude.to(
+        torch.float32 if example.epsilon.dtype == torch.float64 else torch.float64
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="source_amplitude must have the same dtype as epsilon",
+    ):
+        example.run(source_amplitude=source_amplitude)
+
+
+@pytest.mark.cuda
+def test_maxwell_rejects_source_device_mismatch() -> None:
+    example = _example(torch.device("cuda"))
+
+    with pytest.raises(
+        ValueError,
+        match="source_amplitude must be on the same device as epsilon",
+    ):
+        example.run(source_amplitude=example.source_amplitude.cpu())
+
+
+@pytest.mark.parametrize("dimension", [NativeDimension.TM2D, NativeDimension.EM3D])
+def test_native_born_material_rejects_perturbation_dtype_mismatch(
+    dimension: NativeDimension,
+) -> None:
+    from tide.maxwell.common import prepare_born_material
+
+    epsilon = torch.full((4, 5), 4.0, dtype=torch.float64)
+    sigma = torch.zeros_like(epsilon)
+    mu = torch.ones_like(epsilon)
+    depsilon = torch.zeros_like(epsilon, dtype=torch.float32)
+    dsigma = torch.zeros_like(epsilon)
+
+    with pytest.raises(
+        ValueError,
+        match="depsilon must have the same dtype as epsilon",
+    ):
+        prepare_born_material(
+            epsilon,
+            sigma,
+            mu,
+            depsilon,
+            dsigma,
+            1e-11,
+            dimension=dimension,
+        )
+
+
 def test_maxwell3d_requires_nt_if_no_source():
     example = _example(torch.device("cpu"))
     with pytest.raises(ValueError):
@@ -443,13 +623,11 @@ def test_compile_plan_normalizes_legacy_options() -> None:
         mu=torch.ones_like(epsilon),
         python_backend="eager",
         storage_mode="DEVICE",
-        storage_chunk_steps=3,
     )
 
     assert plan.dimension is Dimension.TM2D
     assert plan.backend is BackendPreference.REFERENCE
     assert plan.storage.mode.value == "device"
-    assert plan.storage.chunk_steps == 3
 
 
 def test_compile_plan_detects_batched_3d_models() -> None:
@@ -592,8 +770,6 @@ def test_born_adapter_rejects_unsupported_gradient_targets() -> None:
             mu,
             None,
             None,
-            None,
-            None,
             1.0,
             1e-10,
             None,
@@ -617,7 +793,6 @@ def test_born_adapter_rejects_unsupported_gradient_targets() -> None:
             dm_Hx_z_0=None,
             dm_Hz_x_0=None,
             nt=1,
-            parameterization="epsilon_sigma",
             model_gradient_sampling_interval=1,
             linearize_source=True,
         )
@@ -787,20 +962,6 @@ def test_linearization_decision_owns_background_reuse_capability() -> None:
     assert decision.can_reuse_background(plan)
 
 
-def test_backend_templates_are_validated_and_named() -> None:
-    backend_utils._validate_template_specs()
-    signature = backend_utils.backend_signature("maxwell_tm", "forward")
-
-    assert len(signature) == 54
-    assert signature[:3] == ("ca", "cb", "cq")
-    assert len(signature) == len(set(signature))
-
-
-def test_backend_signature_rejects_unknown_template() -> None:
-    with pytest.raises(KeyError):
-        backend_utils.backend_signature("unknown", "forward")
-
-
 def _capability_cells(
     capabilities: BackendCapabilities,
 ) -> set[
@@ -838,19 +999,19 @@ def test_capability_matrix_matches_documented_cells() -> None:
     model_targets = frozenset({GradientTarget.EPSILON, GradientTarget.SIGMA})
     forward_targets = model_targets | frozenset({GradientTarget.SOURCE})
     jvp_targets = model_targets | frozenset({GradientTarget.PERTURBATION})
-    five_modes = ("auto", "cpu", "device", "disk", "none")
+    three_modes = ("auto", "device", "none")
 
     assert _capability_cells(reference) == {
-        (Dimension.TM2D, ("forward", "vjp"), five_modes, all_targets, True),
-        (Dimension.TM2D, ("jvp",), five_modes, all_targets, False),
+        (Dimension.TM2D, ("forward", "vjp"), three_modes, all_targets, True),
+        (Dimension.TM2D, ("jvp",), three_modes, all_targets, False),
         (
             Dimension.TM2D,
             ("second_vjp",),
-            ("cpu", "device", "disk"),
+            ("device",),
             all_targets,
             False,
         ),
-        (Dimension.EM3D, ("forward", "vjp"), five_modes, all_targets, True),
+        (Dimension.EM3D, ("forward", "vjp"), three_modes, all_targets, True),
         (
             Dimension.EM3D,
             ("jvp",),
@@ -870,22 +1031,22 @@ def test_capability_matrix_matches_documented_cells() -> None:
         (
             Dimension.TM2D,
             ("forward", "vjp"),
-            five_modes,
+            three_modes,
             forward_targets,
             True,
         ),
-        (Dimension.TM2D, ("jvp",), five_modes, jvp_targets, False),
+        (Dimension.TM2D, ("jvp",), three_modes, jvp_targets, False),
         (
             Dimension.TM2D,
             ("second_vjp",),
-            ("cpu", "device", "disk"),
+            ("device",),
             model_targets,
             False,
         ),
         (
             Dimension.EM3D,
             ("forward", "vjp"),
-            five_modes,
+            three_modes,
             forward_targets,
             True,
         ),
@@ -929,16 +1090,17 @@ def test_em3d_jvp_is_in_the_capability_matrix() -> None:
     )
 
 
-def test_native_em3d_born_rejects_host_backed_storage() -> None:
+def test_compile_plan_rejects_removed_host_storage_modes() -> None:
     for storage_mode in ("cpu", "disk"):
-        plan = compile_simulation_plan(
-            operation="jvp",
-            dimension="em3d",
-            epsilon=torch.ones(3, 4, 4, 4),
-            storage_mode=storage_mode,
-        )
-        with pytest.raises(NotImplementedError, match="does not support storage_mode"):
-            select_backend(plan, native_available=True)
+        with pytest.raises(
+            ValueError, match="storage_mode must be one of 'auto', 'device', or 'none'"
+        ):
+            compile_simulation_plan(
+                operation="jvp",
+                dimension="em3d",
+                epsilon=torch.ones(3, 4, 4, 4),
+                storage_mode=storage_mode,
+            )
 
 
 def test_em3d_born_auto_storage_is_rejected_by_the_matrix() -> None:
@@ -954,23 +1116,6 @@ def test_em3d_born_auto_storage_is_rejected_by_the_matrix() -> None:
         select_backend(plan, native_available=True)
     with pytest.raises(NotImplementedError, match="does not support storage_mode"):
         select_backend(plan, native_available=False)
-
-
-def test_native_tm2d_full_hvp_requires_device_storage() -> None:
-    for storage_mode in ("cpu", "disk"):
-        plan = compile_simulation_plan(
-            operation="second_vjp",
-            dimension="tm2d",
-            epsilon=torch.ones(4, 4),
-            hessian_mode="full",
-            storage_mode=storage_mode,
-            python_backend="native",
-        )
-        with pytest.raises(
-            NotImplementedError,
-            match="full second_vjp currently requires storage_mode='device'",
-        ):
-            select_backend(plan, native_available=True)
 
 
 def test_callbacks_are_rejected_for_non_forward_operations() -> None:

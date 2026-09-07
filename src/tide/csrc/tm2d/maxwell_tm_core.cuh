@@ -551,7 +551,8 @@ template <typename T, typename StoreT, int STENCIL_ORDER>
 static TIDE_HOST_DEVICE void forward_kernel_e_with_storage_core(
     GridParams<T> const &params, T const *ca_ptr, T const *cb_ptr, T const *hx,
     T const *hz, T *ey, T *m_hx_z, T *m_hz_x, StoreT *ey_store,
-    StoreT *curl_h_store, bool ca_requires_grad, bool cb_requires_grad,
+    StoreT *curl_h_store, bool epsilon_requires_grad,
+    bool sigma_requires_grad, bool physical_snapshots,
     int64_t y, int64_t x, int64_t shot_idx) {
 
   int const FD_PAD = tide::StencilTraits<STENCIL_ORDER>::FD_PAD;
@@ -587,14 +588,22 @@ static TIDE_HOST_DEVICE void forward_kernel_e_with_storage_core(
 
     T curl_h = dhz_dx - dhx_dz;
 
-    if (ca_requires_grad && ey_store != nullptr) {
-      ey_store[i] = encode_snapshot<StoreT, T>(ey[i]);
+    T const old_ey = ey[i];
+    if (epsilon_requires_grad && ey_store != nullptr) {
+      T const delta_ey =
+          (ca_val - static_cast<T>(1)) * old_ey + cb_val * curl_h;
+      ey_store[i] = encode_snapshot<StoreT, T>(
+          physical_snapshots ? cb_val * delta_ey : old_ey);
     }
-    if (cb_requires_grad && curl_h_store != nullptr) {
-      curl_h_store[i] = encode_snapshot<StoreT, T>(curl_h);
+    if (sigma_requires_grad && curl_h_store != nullptr) {
+      T const mean_ey =
+          static_cast<T>(0.5) *
+          ((static_cast<T>(1) + ca_val) * old_ey + cb_val * curl_h);
+      curl_h_store[i] = encode_snapshot<StoreT, T>(
+          physical_snapshots ? cb_val * mean_ey : curl_h);
     }
 
-    ey[i] = ca_val * ey[i] + cb_val * curl_h;
+    ey[i] = ca_val * old_ey + cb_val * curl_h;
   }
 }
 
@@ -742,18 +751,18 @@ static TIDE_HOST_DEVICE void forward_kernel_e_born_from_snapshots_core(
   }
 }
 
-// Direct bggrad preparation for the full Hessian path. This accumulates the
-// local ca/cb direct term and emits the transposed dcb * lambda contribution
-// into alpha_h* without requiring scattered CPML memory reconstruction.
+// Run after the ordinary E transpose and before the H transpose. For each
+// stretched derivative, q = +/-dcb*lambda adds (1/k+a)*q to the raw-derivative
+// adjoint and q to the current memory adjoint. The next reverse step carries
+// this memory contribution through b, preserving the complete CPML history.
 template <typename T, typename StoreT, int STENCIL_ORDER>
 static TIDE_HOST_DEVICE void born_background_prepare_direct_core(
-    GridParams<T> const &params, T const *cb_ptr, T const *cq_ptr,
-    T const *dca_ptr, T const *dcb_ptr,
+    GridParams<T> const &params, T const *dca_ptr, T const *dcb_ptr,
     T const *lambda_sc_ey, StoreT const *dey_store,
     StoreT const *dcurl_h_store,
     T *grad_ca_shot, T *grad_cb_shot, T *eta_source_old, T *alpha_hz_x,
-    T *alpha_hx_z, int64_t step_ratio_val, int64_t y, int64_t x,
-    int64_t shot_idx) {
+    T *alpha_hx_z, T *m_eta_hz_x, T *m_eta_hx_z,
+    int64_t step_ratio_val, int64_t y, int64_t x, int64_t shot_idx) {
 
   if (y < 0 || x < 0 || y >= params.ny || x >= params.nx ||
       shot_idx >= params.n_shots) {
@@ -775,9 +784,6 @@ static TIDE_HOST_DEVICE void born_background_prepare_direct_core(
 
   T const dca_val = params.ca_batched ? dca_ptr[i] : dca_ptr[j];
   T const dcb_val = params.cb_batched ? dcb_ptr[i] : dcb_ptr[j];
-  T const cb_val = params.cb_batched ? cb_ptr[i] : cb_ptr[j];
-  T const cq_val = params.cq_batched ? cq_ptr[i] : cq_ptr[j];
-  T const scaled_dcb_val = -dcb_val * cq_val / cb_val;
   T const lambda_curr = lambda_sc_ey[i];
 
   if (grad_ca_shot != nullptr && dey_store != nullptr) {
@@ -792,18 +798,20 @@ static TIDE_HOST_DEVICE void born_background_prepare_direct_core(
 
   eta_source_old[i] = dca_val * lambda_curr;
 
-  T const beta_x = scaled_dcb_val * lambda_curr;
+  T const beta_x = dcb_val * lambda_curr;
   if (x >= params.pml_x0 && x < params.pml_x1) {
     alpha_hz_x[i] = beta_x;
   } else {
     alpha_hz_x[i] = beta_x / params.kx[x] + params.ax[x] * beta_x;
+    m_eta_hz_x[i] += beta_x;
   }
 
-  T const beta_z = -scaled_dcb_val * lambda_curr;
+  T const beta_z = -dcb_val * lambda_curr;
   if (y >= params.pml_y0 && y < params.pml_y1) {
     alpha_hx_z[i] = beta_z;
   } else {
     alpha_hx_z[i] = beta_z / params.ky[y] + params.ay[y] * beta_z;
+    m_eta_hx_z[i] += beta_z;
   }
 }
 

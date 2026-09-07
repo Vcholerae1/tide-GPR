@@ -240,11 +240,8 @@ def maxwell3d(
     receiver_component: str = "ey",
     python_backend: bool | str = False,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
-    storage_chunk_steps: int = 0,
     n_threads: int | None = None,
     dispersion: DebyeDispersion | None = None,
     fallback: Literal["reference", "error"] = "reference",
@@ -252,6 +249,8 @@ def maxwell3d(
     """3D Maxwell equations solver.
 
     Coordinate convention is `[z, y, x]`.
+    Use `maxwell3d_hvp` for second-order derivatives with the native backend;
+    its custom backward is intentionally not double-differentiable.
 
     """
     epsilon_input = epsilon
@@ -343,11 +342,8 @@ def maxwell3d(
         sigma=sigma,
         mu=mu,
         storage_mode=storage_mode,
-        storage_path=storage_path,
         storage_compression=storage_compression,
         storage_bytes_limit_device=storage_bytes_limit_device,
-        storage_bytes_limit_host=storage_bytes_limit_host,
-        storage_chunk_steps=storage_chunk_steps,
         n_threads=n_threads,
         fallback=fallback,
         has_callbacks=forward_callback is not None or backward_callback is not None,
@@ -666,11 +662,8 @@ def maxwell3d(
                 source_component,
                 receiver_component,
                 storage_mode,
-                storage_path,
                 storage_compression,
                 storage_bytes_limit_device,
-                storage_bytes_limit_host,
-                storage_chunk_steps,
                 n_threads,
                 dispersion,
                 validate_material_inputs=False,
@@ -860,11 +853,8 @@ def maxwell3d(
         source_component,
         receiver_component,
         storage_mode,
-        storage_path,
         storage_compression,
         storage_bytes_limit_device,
-        storage_bytes_limit_host,
-        storage_chunk_steps,
         n_threads,
         dispersion,
         fallback=fallback,

@@ -99,5 +99,72 @@ class ReceiverObjective:
         correction = linearized.second_vjp(direction, data_gradient)
         return _add_gradients(gauss_newton, correction)
 
+    def hvp_batch(
+        self,
+        linearized: LinearizedMaxwell,
+        direction: EMDirection,
+        *,
+        mode: Literal["full", "gauss_newton"] = "gauss_newton",
+        block_size: int = 4,
+    ) -> EMGradient:
+        """Apply the receiver Hessian to directions shaped ``(K, *model.shape)``.
+
+        The direction axis is independent of the shot axis: custom losses see
+        the original receiver layout for each direction, including shot coupling.
+        Eligible native TM Gauss-Newton calls reuse background snapshots until
+        the linearization is closed. Other configurations compose scalar HVPs.
+        """
+        linearized._validate_open()
+        if mode not in {"full", "gauss_newton"}:
+            raise ValueError("mode must be 'full' or 'gauss_newton'.")
+        if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+            raise ValueError("block_size must be a positive integer.")
+        supplied = [
+            value for value in (direction.epsilon, direction.sigma, direction.mu)
+            if value is not None
+        ]
+        if not supplied:
+            raise ValueError("At least one model direction must be provided.")
+        count = supplied[0].shape[0] if supplied[0].ndim else 0
+        if count < 1:
+            raise ValueError("Direction batches must be non-empty.")
+        for name in ("epsilon", "sigma", "mu"):
+            value = getattr(direction, name)
+            parameter = getattr(linearized.model, name)
+            if value is not None and (
+                value.shape != (count, *parameter.shape)
+                or value.dtype != parameter.dtype
+                or value.device != parameter.device
+            ):
+                raise ValueError(
+                    f"The {name} direction batch must have shape "
+                    f"{(count, *parameter.shape)} and match the model dtype/device."
+                )
+        if mode == "gauss_newton" and isinstance(linearized, LinearizedMaxwellTM):
+            cached = linearized._receiver_gn_hvp_batch(
+                direction, observed_data=self.observed_data, loss=self.loss,
+                block_size=block_size,
+            )
+            if cached is not None:
+                return cached
+        products = [
+            self.hvp(
+                linearized,
+                EMDirection(**{
+                    name: None if getattr(direction, name) is None
+                    else getattr(direction, name)[index]
+                    for name in ("epsilon", "sigma", "mu")
+                }),
+                mode=mode,
+            )
+            for index in range(count)
+        ]
+        return EMGradient(**{
+            name: None if getattr(products[0], name) is None else torch.stack(
+                [getattr(product, name) for product in products]
+            )
+            for name in ("epsilon", "sigma", "mu")
+        })
+
 
 __all__ = ["ReceiverLoss", "ReceiverObjective"]

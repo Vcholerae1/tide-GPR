@@ -14,6 +14,7 @@
 
 #include "common_gpu.h"
 #include "storage_utils.h"
+#include "native/native_abi.h"
 
 #ifndef TIDE_DEVICE
 #define TIDE_DEVICE cuda

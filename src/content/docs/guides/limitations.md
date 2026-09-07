@@ -29,13 +29,13 @@ Always make derivative targets explicit when a workflow uses only a subset. This
 
 Storage support depends on operation and dimension:
 
-- Forward and VJP paths accept automatic, device, CPU, disk, or no snapshot storage where the backend row allows it.
-- Native TM2D JVP supports automatic, device, CPU, disk, and none.
-- Native EM3D JVP uses device or none.
-- Native TM2D second VJP supports device, CPU, or disk.
-- Native EM3D second VJP requires device storage.
+- Forward and VJP paths accept automatic, device, or no snapshot storage where
+  the backend row allows it.
+- Native JVP paths accept device or no snapshot storage where advertised.
+- Native second VJP paths require device storage.
 
-Reference capability is broader for several combinations, but a reference fallback can be substantially slower.
+Host-memory and disk snapshot modes are not supported. `auto` raises
+`MemoryError` when the configured device limit is insufficient.
 
 ## Callbacks
 
@@ -61,8 +61,8 @@ Graph-space and Sinkhorn receiver losses are computationally heavier than MSE an
 
 ## Operational boundaries
 
-- Large 3D derivative runs can exceed device and host memory even when forward inference fits.
-- Disk-backed snapshots depend strongly on local filesystem performance.
+- Large 3D derivative runs can exceed device memory even when forward inference fits.
+- Snapshot storage does not spill to host memory or disk.
 - `torch.compile` startup and recompilation costs can dominate short reference runs.
 - Native library availability depends on platform, compiler, CUDA toolkit, and built architectures.
 - Hardware-specific benchmark numbers are not portable evidence of application performance.

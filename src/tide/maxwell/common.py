@@ -5,13 +5,33 @@ import torch
 
 from ..dispersion import DebyeDispersion
 from ..callbacks import Callback, CallbackState
+from ..native_execution import NativeDimension, native_prepare_born_material
 from ..padding import create_or_pad
-from ..storage import STORAGE_CPU, STORAGE_DISK, STORAGE_NONE
+from ..storage import STORAGE_NONE
+from ..utils import EP0
 
 _CTX_HANDLE_REGISTRY: dict[int, dict[str, Any]] = {}
 _CTX_HANDLE_COUNTER = iter(range(1 << 62))
 
 ReceiverMisfit = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+
+def _validate_tensor_compatibility(
+    reference: torch.Tensor,
+    tensor: torch.Tensor | None,
+    name: str,
+    *,
+    match_shape: bool = False,
+    match_dtype: bool = True,
+) -> None:
+    if tensor is None:
+        return
+    if tensor.device != reference.device:
+        raise ValueError(f"{name} must be on the same device as epsilon.")
+    if match_dtype and tensor.dtype != reference.dtype:
+        raise ValueError(f"{name} must have the same dtype as epsilon.")
+    if match_shape and tensor.shape != reference.shape:
+        raise ValueError(f"{name} must have the same shape as epsilon.")
+
 
 
 def _register_ctx_handle(ctx_data: dict[str, Any]) -> torch.Tensor:
@@ -46,15 +66,7 @@ def _make_storage_streams(
         return 0, 0, ()
 
     compute_stream = torch.cuda.current_stream(device=device)
-    storage_stream = None
-    if storage_mode in {STORAGE_CPU, STORAGE_DISK}:
-        storage_stream = torch.cuda.Stream(device=device)
-
-    handles = (_stream_handle(compute_stream), _stream_handle(storage_stream))
-    keepalive = tuple(
-        stream for stream in (compute_stream, storage_stream) if stream is not None
-    )
-    return handles[0], handles[1], keepalive
+    return _stream_handle(compute_stream), 0, (compute_stream,)
 
 
 def _make_compute_stream(
@@ -62,6 +74,136 @@ def _make_compute_stream(
 ) -> tuple[int, tuple[Any, ...]]:
     compute_stream_handle, _, keepalive = _make_storage_streams(device, STORAGE_NONE)
     return compute_stream_handle, keepalive
+
+
+class _NativeBornMaterialFunc(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        epsilon: torch.Tensor,
+        sigma: torch.Tensor,
+        mu: torch.Tensor,
+        depsilon: torch.Tensor,
+        dsigma: torch.Tensor,
+        dt: float,
+        dimension: NativeDimension,
+    ) -> tuple[torch.Tensor, ...]:
+        for name, tensor in (
+            ("sigma", sigma),
+            ("mu", mu),
+            ("depsilon", depsilon),
+            ("dsigma", dsigma),
+        ):
+            _validate_tensor_compatibility(
+                epsilon,
+                tensor,
+                name,
+                match_shape=True,
+            )
+        ca = torch.empty_like(epsilon)
+        cb = torch.empty_like(epsilon)
+        cq = torch.empty_like(epsilon)
+        dca = torch.empty_like(epsilon)
+        dcb = torch.empty_like(epsilon)
+        stream_handle, stream_keepalive = _make_compute_stream(epsilon.device)
+        native_prepare_born_material(
+            dimension=dimension,
+            stencil=2,
+            epsilon=epsilon,
+            sigma=sigma,
+            mu=mu,
+            depsilon=depsilon,
+            dsigma=dsigma,
+            ca=ca,
+            cb=cb,
+            cq=cq,
+            dca=dca,
+            dcb=dcb,
+            dt=dt,
+            stream=stream_handle,
+        )
+        ctx.save_for_backward(epsilon, sigma, depsilon, dsigma, ca, cb)
+        ctx.dt = dt
+        ctx.stream_keepalive = stream_keepalive
+        return ca, cb, cq, dca, dcb
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_ca: torch.Tensor | None,
+        grad_cb: torch.Tensor | None,
+        grad_cq: torch.Tensor | None,
+        grad_dca: torch.Tensor | None,
+        grad_dcb: torch.Tensor | None,
+    ) -> tuple[Any, ...]:
+        epsilon, sigma, depsilon, dsigma, ca, cb = ctx.saved_tensors
+        del grad_cq
+        zero = torch.zeros((), device=cb.device, dtype=cb.dtype)
+        grad_ca = zero if grad_ca is None else grad_ca
+        grad_cb = zero if grad_cb is None else grad_cb
+        grad_dca = zero if grad_dca is None else grad_dca
+        grad_dcb = zero if grad_dcb is None else grad_dcb
+
+        dt = ctx.dt
+        cb_sq = cb * cb
+        cb_cu = cb_sq * cb
+        dca_depsilon = EP0 * (1.0 - ca) * cb / dt
+        dcb_depsilon = -EP0 * cb_sq / dt
+        dca_dsigma = -0.5 * (1.0 + ca) * cb
+        dcb_dsigma = -0.5 * cb_sq
+
+        d2ca_depsilon2 = -2.0 * EP0 * EP0 * sigma * cb_cu / (dt * dt)
+        d2ca_depsilon_dsigma = EP0 * ca * cb_sq / dt
+        d2ca_dsigma2 = EP0 * epsilon * cb_cu / dt
+        d2cb_depsilon2 = 2.0 * EP0 * EP0 * cb_cu / (dt * dt)
+        d2cb_depsilon_dsigma = EP0 * cb_cu / dt
+        d2cb_dsigma2 = 0.5 * cb_cu
+
+        grad_epsilon = (
+            grad_ca * dca_depsilon
+            + grad_cb * dcb_depsilon
+            + grad_dca * (d2ca_depsilon2 * depsilon + d2ca_depsilon_dsigma * dsigma)
+            + grad_dcb * (d2cb_depsilon2 * depsilon + d2cb_depsilon_dsigma * dsigma)
+        )
+        grad_sigma = (
+            grad_ca * dca_dsigma
+            + grad_cb * dcb_dsigma
+            + grad_dca * (d2ca_depsilon_dsigma * depsilon + d2ca_dsigma2 * dsigma)
+            + grad_dcb * (d2cb_depsilon_dsigma * depsilon + d2cb_dsigma2 * dsigma)
+        )
+        grad_depsilon = grad_dca * dca_depsilon + grad_dcb * dcb_depsilon
+        grad_dsigma = grad_dca * dca_dsigma + grad_dcb * dcb_dsigma
+        return (
+            grad_epsilon,
+            grad_sigma,
+            None,
+            grad_depsilon,
+            grad_dsigma,
+            None,
+            None,
+        )
+
+
+def prepare_born_material(
+    epsilon: torch.Tensor,
+    sigma: torch.Tensor,
+    mu: torch.Tensor,
+    depsilon: torch.Tensor,
+    dsigma: torch.Tensor,
+    dt: float,
+    *,
+    dimension: NativeDimension,
+) -> tuple[torch.Tensor, ...]:
+    """Prepare Born coefficients natively while preserving physical autograd."""
+    return _NativeBornMaterialFunc.apply(
+        epsilon,
+        sigma,
+        mu,
+        depsilon,
+        dsigma,
+        dt,
+        dimension,
+    )
 
 
 def _clone_param(param: torch.Tensor) -> torch.Tensor:
@@ -77,6 +219,8 @@ def _receiver_data_gradient(
 ) -> torch.Tensor:
     """Return the receiver-space objective gradient at ``predicted_data``."""
     loss = misfit_fn(predicted_data, observed_data)
+    if loss.ndim != 0:
+        raise ValueError("Receiver loss must return a scalar tensor.")
     return torch.autograd.grad(
         loss,
         predicted_data,
@@ -548,6 +692,16 @@ def _normalize_structured_batch(
     )
     B = int(model_meta["B"])
     model_batched = bool(model_meta["model_batched"])
+    for name, (tensor, _) in shot_tensors.items():
+        _validate_tensor_compatibility(
+            epsilon,
+            tensor,
+            name,
+            match_dtype=bool(tensor is not None and tensor.is_floating_point()),
+        )
+    for name, tensor in (state_tensors or {}).items():
+        _validate_tensor_compatibility(epsilon, tensor, name)
+
 
     S_candidates: list[int] = []
     for name, (tensor, tail_ndim) in shot_tensors.items():

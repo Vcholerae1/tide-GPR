@@ -2,17 +2,31 @@ from collections.abc import Sequence
 
 import torch
 
+from ..native_execution import (
+    EM3DBuffer,
+    NativeDimension,
+    NativeExecutionPlan,
+    NativeOperation,
+    make_native_buffer_set,
+    make_native_storage,
+    make_native_workspace,
+)
 from ..storage import _normalize_storage_compression
 from .. import staggered
 from ..grid_utils import _normalize_grid_spacing_3d, _normalize_pml_width_3d
 from ..padding import create_or_pad, zero_interior
-from ..utils import (
-    C0,
-    compile_material_coefficients,
-    linearize_material_coefficients,
-)
+from ..utils import C0
 from ..validation import validate_model_gradient_sampling_interval
-from .maxwell3d_born_autograd import Born3DForwardFunc
+from .common import _make_compute_stream, prepare_born_material
+from .maxwell3d_born_autograd import (
+    Born3DForwardFunc,
+    _BACKGROUND_ROLES,
+    _PROFILE_ROLES,
+    _TANGENT_ROLES,
+    _born_flags,
+    _born_plan_config,
+    _role_values,
+)
 from .validation_internal import _COMPONENT_TO_INDEX_3D
 
 
@@ -73,8 +87,6 @@ def born3d_c_cuda(
     mu: torch.Tensor,
     depsilon: torch.Tensor | None,
     dsigma: torch.Tensor | None,
-    dca: torch.Tensor | None,
-    dcb: torch.Tensor | None,
     grid_spacing: float | Sequence[float],
     dt: float,
     source_amplitude: torch.Tensor | None,
@@ -120,20 +132,16 @@ def born3d_c_cuda(
     dm_ex_y_0: torch.Tensor | None,
     dm_ey_x_0: torch.Tensor | None,
     nt: int | None,
-    parameterization: str,
     model_gradient_sampling_interval: int,
     linearize_source: bool,
     source_component: str,
     receiver_component: str,
     storage_mode: str = "device",
-    storage_path: str = ".",
     storage_compression: bool | str = False,
     storage_bytes_limit_device: int | None = None,
-    storage_bytes_limit_host: int | None = None,
     n_threads: int | None = None,
     return_background_receiver_amplitudes: bool = False,
 ):
-    from .. import backend_utils
 
     if epsilon.ndim != 3:
         raise NotImplementedError(
@@ -141,11 +149,6 @@ def born3d_c_cuda(
         )
     if sigma.shape != epsilon.shape or mu.shape != epsilon.shape:
         raise RuntimeError("sigma and mu must have the same shape as epsilon")
-    if parameterization not in {"epsilon_sigma", "ca_cb"}:
-        raise ValueError(
-            "parameterization must be 'epsilon_sigma' or 'ca_cb', "
-            f"got {parameterization!r}."
-        )
 
     source_requires_grad = bool(
         source_amplitude is not None and source_amplitude.requires_grad
@@ -214,7 +217,6 @@ def born3d_c_cuda(
 
     device = epsilon.device
     dtype = epsilon.dtype
-    backend_device = device
     if device.type not in {"cpu", "cuda"}:
         raise NotImplementedError("C/CUDA backend supports only cpu and cuda devices.")
 
@@ -274,64 +276,36 @@ def born3d_c_cuda(
         mu, total_pad, device, dtype, padded_size, mode="replicate"
     )
 
-    material = compile_material_coefficients(
-        epsilon_padded,
-        sigma_padded,
-        mu_padded,
-        dt,
+    depsilon_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if depsilon is None else depsilon,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
     )
-    ca = material["ca"][None, :, :, :].contiguous()
-    cb = material["cb"][None, :, :, :].contiguous()
-    cq = material["cq"][None, :, :, :].contiguous()
-
-    if parameterization == "epsilon_sigma":
-        depsilon_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype)
-            if depsilon is None
-            else depsilon,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dsigma_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dca_padded, dcb_padded = linearize_material_coefficients(
-            epsilon_padded,
-            sigma_padded,
-            material["ca"],
-            material["cb"],
-            dt,
-            depsilon_r=depsilon_padded,
-            dsigma=dsigma_padded,
-        )
-    else:
-        dca_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dca is None else dca,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-        dcb_padded = create_or_pad(
-            torch.empty(0, device=device, dtype=dtype) if dcb is None else dcb,
-            total_pad,
-            device,
-            dtype,
-            padded_size,
-            mode="constant",
-        )
-
-    dca_native = dca_padded[None, :, :, :].contiguous()
-    dcb_native = dcb_padded[None, :, :, :].contiguous()
+    dsigma_padded = create_or_pad(
+        torch.empty(0, device=device, dtype=dtype) if dsigma is None else dsigma,
+        total_pad,
+        device,
+        dtype,
+        padded_size,
+        mode="replicate",
+    )
+    ca, cb, cq, dca_native, dcb_native = prepare_born_material(
+        epsilon_padded.contiguous(),
+        sigma_padded.contiguous(),
+        mu_padded.contiguous(),
+        depsilon_padded.contiguous(),
+        dsigma_padded.contiguous(),
+        dt,
+        dimension=NativeDimension.EM3D,
+    )
+    ca = ca.unsqueeze(0)
+    cb = cb.unsqueeze(0)
+    cq = cq.unsqueeze(0)
+    dca_native = dca_native.unsqueeze(0)
+    dcb_native = dcb_native.unsqueeze(0)
 
     flat_model_shape = padded_nz * padded_ny * padded_nx
     if source_location is not None and source_location.numel() > 0:
@@ -846,24 +820,6 @@ def born3d_c_cuda(
     source_component_idx = _COMPONENT_TO_INDEX_3D[source_component]
     receiver_component_idx = _COMPONENT_TO_INDEX_3D[receiver_component]
 
-    symbols = ("born_forward_with_storage" if needs_autograd else "born_forward",)
-    if needs_autograd:
-        symbols += ("born_backward",)
-    if background_coeff_requires_grad:
-        symbols += ("born_backward_bggrad",)
-    try:
-        for symbol_name in symbols:
-            _ = backend_utils.get_backend_function(
-                "maxwell_3d", symbol_name, stencil, dtype, backend_device
-            )
-    except (RuntimeError, AttributeError, TypeError) as exc:
-        # Fallbacks are owned by select_backend; a missing kernel symbol is a
-        # build/availability bug that must not silently switch to Python.
-        raise RuntimeError(
-            f"3D native born symbols are unavailable ({exc}); select the "
-            "Python reference backend explicitly."
-        ) from exc
-
     if needs_autograd:
         meta = {
             "dt": dt,
@@ -888,7 +844,6 @@ def born3d_c_cuda(
             "rdz": 1.0 / dz,
             "rdy": 1.0 / dy,
             "rdx": 1.0 / dx,
-            "backend_device": backend_device,
             "storage_compression": storage_compression,
             "return_background_receiver_amplitudes": (
                 return_background_receiver_amplitudes
@@ -969,13 +924,6 @@ def born3d_c_cuda(
             background_receiver_amplitudes,
         ) = outputs
     else:
-        forward_func = backend_utils.get_backend_function(
-            "maxwell_3d",
-            "born_forward",
-            stencil,
-            dtype,
-            backend_device,
-        )
         if n_receivers > 0:
             receiver_amplitudes = torch.zeros(
                 nt_steps, n_shots, n_receivers, device=device, dtype=dtype
@@ -989,113 +937,27 @@ def born3d_c_cuda(
             receiver_amplitudes = torch.empty(0, device=device, dtype=dtype)
             background_receiver_amplitudes = torch.empty(0, device=device, dtype=dtype)
 
-        compute_stream_handle = 0
-        if device.type == "cuda":
-            compute_stream_handle = int(
-                getattr(torch.cuda.current_stream(device=device), "cuda_stream", 0) or 0
-            )
-        device_idx = (
-            device.index if device.type == "cuda" and device.index is not None else 0
+        background_wavefields = (
+            Ex,
+            Ey,
+            Ez,
+            Hx,
+            Hy,
+            Hz,
+            m_hz_y,
+            m_hy_z,
+            m_hx_z,
+            m_hz_x,
+            m_hy_x,
+            m_hx_y,
+            m_ey_z,
+            m_ez_y,
+            m_ez_x,
+            m_ex_z,
+            m_ex_y,
+            m_ey_x,
         )
-
-        forward_func(
-            backend_utils.tensor_to_ptr(ca),
-            backend_utils.tensor_to_ptr(cb),
-            backend_utils.tensor_to_ptr(cq),
-            backend_utils.tensor_to_ptr(dca_native),
-            backend_utils.tensor_to_ptr(dcb_native),
-            backend_utils.tensor_to_ptr(f0),
-            backend_utils.tensor_to_ptr(df),
-            backend_utils.tensor_to_ptr(Ex),
-            backend_utils.tensor_to_ptr(Ey),
-            backend_utils.tensor_to_ptr(Ez),
-            backend_utils.tensor_to_ptr(Hx),
-            backend_utils.tensor_to_ptr(Hy),
-            backend_utils.tensor_to_ptr(Hz),
-            backend_utils.tensor_to_ptr(m_hz_y),
-            backend_utils.tensor_to_ptr(m_hy_z),
-            backend_utils.tensor_to_ptr(m_hx_z),
-            backend_utils.tensor_to_ptr(m_hz_x),
-            backend_utils.tensor_to_ptr(m_hy_x),
-            backend_utils.tensor_to_ptr(m_hx_y),
-            backend_utils.tensor_to_ptr(m_ey_z),
-            backend_utils.tensor_to_ptr(m_ez_y),
-            backend_utils.tensor_to_ptr(m_ez_x),
-            backend_utils.tensor_to_ptr(m_ex_z),
-            backend_utils.tensor_to_ptr(m_ex_y),
-            backend_utils.tensor_to_ptr(m_ey_x),
-            backend_utils.tensor_to_ptr(dEx),
-            backend_utils.tensor_to_ptr(dEy),
-            backend_utils.tensor_to_ptr(dEz),
-            backend_utils.tensor_to_ptr(dHx),
-            backend_utils.tensor_to_ptr(dHy),
-            backend_utils.tensor_to_ptr(dHz),
-            backend_utils.tensor_to_ptr(dm_hz_y),
-            backend_utils.tensor_to_ptr(dm_hy_z),
-            backend_utils.tensor_to_ptr(dm_hx_z),
-            backend_utils.tensor_to_ptr(dm_hz_x),
-            backend_utils.tensor_to_ptr(dm_hy_x),
-            backend_utils.tensor_to_ptr(dm_hx_y),
-            backend_utils.tensor_to_ptr(dm_ey_z),
-            backend_utils.tensor_to_ptr(dm_ez_y),
-            backend_utils.tensor_to_ptr(dm_ez_x),
-            backend_utils.tensor_to_ptr(dm_ex_z),
-            backend_utils.tensor_to_ptr(dm_ex_y),
-            backend_utils.tensor_to_ptr(dm_ey_x),
-            backend_utils.tensor_to_ptr(receiver_amplitudes),
-            backend_utils.tensor_to_ptr(background_receiver_amplitudes),
-            *(backend_utils.tensor_to_ptr(p) for p in profiles),
-            backend_utils.tensor_to_ptr(sources_i),
-            backend_utils.tensor_to_ptr(receivers_i),
-            1.0 / dz,
-            1.0 / dy,
-            1.0 / dx,
-            dt,
-            nt_steps,
-            n_shots,
-            padded_nz,
-            padded_ny,
-            padded_nx,
-            n_sources,
-            n_receivers,
-            gradient_sampling_interval,
-            False,
-            False,
-            False,
-            0,
-            pml_z0,
-            pml_y0,
-            pml_x0,
-            pml_z1,
-            pml_y1,
-            pml_x1,
-            source_component_idx,
-            receiver_component_idx,
-            n_threads_val,
-            device_idx,
-            0,
-            compute_stream_handle,
-        )
-        (
-            dEx_out,
-            dEy_out,
-            dEz_out,
-            dHx_out,
-            dHy_out,
-            dHz_out,
-            dm_hz_y_out,
-            dm_hy_z_out,
-            dm_hx_z_out,
-            dm_hz_x_out,
-            dm_hy_x_out,
-            dm_hx_y_out,
-            dm_ey_z_out,
-            dm_ez_y_out,
-            dm_ez_x_out,
-            dm_ex_z_out,
-            dm_ex_y_out,
-            dm_ey_x_out,
-        ) = (
+        scattered_wavefields = (
             dEx,
             dEy,
             dEz,
@@ -1115,6 +977,89 @@ def born3d_c_cuda(
             dm_ex_y,
             dm_ey_x,
         )
+        buffer_values = {
+            EM3DBuffer.CA: ca,
+            EM3DBuffer.CB: cb,
+            EM3DBuffer.CQ: cq,
+            EM3DBuffer.DCA: dca_native,
+            EM3DBuffer.DCB: dcb_native,
+            EM3DBuffer.SOURCE: f0,
+            EM3DBuffer.D_SOURCE: df,
+            EM3DBuffer.D_RECEIVER: receiver_amplitudes,
+            EM3DBuffer.BACKGROUND_RECEIVER: background_receiver_amplitudes,
+            EM3DBuffer.SOURCE_INDEX: sources_i,
+            EM3DBuffer.RECEIVER_INDEX: receivers_i,
+        }
+        buffer_values.update(_role_values(_PROFILE_ROLES, profiles))
+        buffer_values.update(_role_values(_BACKGROUND_ROLES, background_wavefields))
+        buffer_values.update(_role_values(_TANGENT_ROLES, scattered_wavefields))
+        native_buffers = make_native_buffer_set(buffer_values)
+        native_storage = make_native_storage({}, storage_format=0, shot_bytes=0)
+        compute_stream_handle, _stream_keepalive = _make_compute_stream(device)
+        native_workspace = make_native_workspace({}, stream=compute_stream_handle)
+        plan_meta = {
+            "dt": dt,
+            "nt": nt_steps,
+            "n_shots": n_shots,
+            "nz": padded_nz,
+            "ny": padded_ny,
+            "nx": padded_nx,
+            "n_sources": n_sources,
+            "n_receivers": n_receivers,
+            "step_ratio": gradient_sampling_interval,
+            "accuracy": stencil,
+            "pml_z0": pml_z0,
+            "pml_y0": pml_y0,
+            "pml_x0": pml_x0,
+            "pml_z1": pml_z1,
+            "pml_y1": pml_y1,
+            "pml_x1": pml_x1,
+            "source_component_idx": source_component_idx,
+            "receiver_component_idx": receiver_component_idx,
+            "n_threads": n_threads_val,
+            "rdz": 1.0 / dz,
+            "rdy": 1.0 / dy,
+            "rdx": 1.0 / dx,
+        }
+        config = _born_plan_config(
+            plan_meta,
+            device=device,
+            dtype=dtype,
+            operation=NativeOperation.JVP,
+            flags=_born_flags(
+                ca_requires_grad=False,
+                cb_requires_grad=False,
+                dca_requires_grad=False,
+                dcb_requires_grad=False,
+            ),
+            start_t=0,
+        )
+        with NativeExecutionPlan(config) as plan:
+            plan.execute_forward(
+                native_buffers,
+                storage=native_storage,
+                workspace=native_workspace,
+            )
+        (
+            dEx_out,
+            dEy_out,
+            dEz_out,
+            dHx_out,
+            dHy_out,
+            dHz_out,
+            dm_hz_y_out,
+            dm_hy_z_out,
+            dm_hx_z_out,
+            dm_hz_x_out,
+            dm_hy_x_out,
+            dm_hx_y_out,
+            dm_ey_z_out,
+            dm_ez_y_out,
+            dm_ez_x_out,
+            dm_ex_z_out,
+            dm_ex_y_out,
+            dm_ey_x_out,
+        ) = scattered_wavefields
 
     s = (
         slice(None),

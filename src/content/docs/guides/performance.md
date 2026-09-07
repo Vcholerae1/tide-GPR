@@ -34,7 +34,7 @@ Run one warm-up before timing CUDA. Synchronize the device around measured regio
 
 CPU is useful for small deterministic tests, float64 studies, installation checks, and environments without a supported GPU. CUDA is normally preferred for larger grids and shot batches.
 
-GPU use is not automatically faster. Tiny models, short time axes, sparse callbacks, host-backed snapshots, and repeated Python setup can dominate kernel work. Compare complete calls on the actual target device.
+GPU use is not automatically faster. Tiny models, short time axes, sparse callbacks, large device-resident snapshot sets, and repeated Python setup can dominate kernel work. Compare complete calls on the actual target device.
 
 ## Shot batch size
 
@@ -55,14 +55,13 @@ Higher stencil order costs more per cell but can reduce dispersion at a given sp
 
 ## Snapshot placement
 
-For derivative workloads:
+For derivative workloads, device storage avoids transfer but consumes device
+memory. BF16 compression reduces capacity and bandwidth with a precision
+trade-off. `auto` provides a capacity guard; it does not select a slower
+off-device tier.
 
-- `device` avoids transfer but consumes VRAM.
-- `cpu` trades VRAM for transfer and pinned or pageable host behavior.
-- `disk` adds filesystem I/O.
-- BF16 compression reduces capacity and bandwidth with a precision trade-off.
-
-Measure forward and backward separately. A storage mode can leave forward time unchanged while making the reverse pass much slower.
+Measure forward and backward separately. Snapshot traffic can leave forward
+time nearly unchanged while making the reverse pass substantially slower.
 
 ## Gradient sampling
 

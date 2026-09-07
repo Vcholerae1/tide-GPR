@@ -213,10 +213,10 @@ def backend_capabilities(name: BackendPreference) -> BackendCapabilities:
     """
     all_targets = frozenset(GradientTarget)
     if name is BackendPreference.REFERENCE:
-        forward_storage = frozenset({"auto", "device", "cpu", "disk", "none"})
-        jvp_tm2d_storage = frozenset({"auto", "device", "cpu", "disk", "none"})
+        forward_storage = frozenset({"auto", "device", "none"})
+        jvp_tm2d_storage = frozenset({"auto", "device", "none"})
         jvp_em3d_storage = frozenset({"device", "none"})
-        second_vjp_tm2d_storage = frozenset({"device", "cpu", "disk"})
+        second_vjp_tm2d_storage = frozenset({"device"})
         second_vjp_em3d_storage = frozenset({"device"})
         rows: list[BackendCapability] = []
         for dimension in Dimension:
@@ -274,7 +274,7 @@ def backend_capabilities(name: BackendPreference) -> BackendCapabilities:
                     operations=frozenset({Operation.FORWARD, Operation.VJP}),
                     devices=frozenset({"cpu", "cuda"}),
                     dtypes=frozenset({torch.float32, torch.float64}),
-                    storage_modes=frozenset({"auto", "device", "cpu", "disk", "none"}),
+                    storage_modes=frozenset({"auto", "device", "none"}),
                     gradient_targets=forward_targets,
                     callbacks=True,
                 )
@@ -286,9 +286,7 @@ def backend_capabilities(name: BackendPreference) -> BackendCapabilities:
                         operations=frozenset({Operation.JVP}),
                         devices=frozenset({"cpu", "cuda"}),
                         dtypes=frozenset({torch.float32, torch.float64}),
-                        storage_modes=frozenset(
-                            {"auto", "device", "cpu", "disk", "none"}
-                        ),
+                        storage_modes=frozenset({"auto", "device", "none"}),
                         gradient_targets=born_targets,
                         callbacks=False,
                         reusable_background=True,
@@ -300,7 +298,7 @@ def backend_capabilities(name: BackendPreference) -> BackendCapabilities:
                         operations=frozenset({Operation.SECOND_VJP}),
                         devices=frozenset({"cpu", "cuda"}),
                         dtypes=frozenset({torch.float32, torch.float64}),
-                        storage_modes=frozenset({"device", "cpu", "disk"}),
+                        storage_modes=frozenset({"device"}),
                         gradient_targets=model_targets,
                         callbacks=False,
                     )

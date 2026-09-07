@@ -3,9 +3,21 @@ from typing import Any
 
 import torch
 
+from ..native_execution import (
+    NativeDimension,
+    NativeExecutionPlan,
+    NativeOperation,
+    NativePlanFlag,
+    TM2DBuffer,
+    TM2DStorageRole,
+    TM2DWorkspaceRole,
+    make_native_buffer_set,
+    make_native_storage,
+    make_native_workspace,
+    make_plan_config,
+)
 from ..storage import (
     STORAGE_DEVICE,
-    STORAGE_DISK,
     STORAGE_NONE,
     SnapshotAllocator,
     resolve_snapshot_storage,
@@ -81,7 +93,6 @@ class BornTMForwardFunc(torch.autograd.Function):
         pml_x1: int,
         storage_mode_str: str,
         storage_format: int,
-        storage_path: str,
         storage_compression: bool | str,
         Ey: torch.Tensor,
         Hx: torch.Tensor,
@@ -108,7 +119,6 @@ class BornTMForwardFunc(torch.autograd.Function):
         background_n_shots: int = 0,
         enable_second_order: bool = True,
     ) -> tuple[Any, ...]:
-        from .. import backend_utils
 
         device = dEy.device
         coeff_dtype = ca.dtype
@@ -156,17 +166,9 @@ class BornTMForwardFunc(torch.autograd.Function):
                 0, device=device, dtype=coeff_dtype
             )
 
-        device_idx = (
-            device.index if device.type == "cuda" and device.index is not None else 0
-        )
-
-        backward_storage_tensors: list[torch.Tensor] = []
-        backward_storage_objects: list[Any] = []
-        backward_storage_filename_arrays: list[Any] = []
+        backward_storage_tensors: list[torch.Tensor]
         storage_mode = STORAGE_NONE
         shot_bytes_uncomp = 0
-        store_dtype = coeff_dtype
-        stream_keepalive: tuple[Any, ...] = ()
         storage_spec = resolve_snapshot_storage(
             storage_mode=storage_mode_str,
             storage_compression=storage_compression if needs_storage else False,
@@ -177,60 +179,30 @@ class BornTMForwardFunc(torch.autograd.Function):
             shot_shape=(n_shots, ny, nx),
             enabled=needs_storage,
         )
-        snapshot_allocator = SnapshotAllocator(
-            storage_spec,
-            device,
-            storage_path,
-            host_flatten_spatial=True,
-        )
+        snapshot_allocator = SnapshotAllocator(storage_spec, device)
         direct_snapshot_tensors = snapshot_allocator.group(2, False)
         lambda_store = snapshot_allocator.empty()
+        ey_store = snapshot_allocator.empty()
+        curl_store = snapshot_allocator.empty()
+        native_storage = None
 
         if needs_storage:
             storage_mode = storage_spec.mode
-            store_dtype = storage_spec.dtype
-            compute_stream_handle, storage_stream_handle, stream_keepalive = (
+            compute_stream_handle, _storage_stream_handle, stream_keepalive = (
                 _make_tm_storage_streams(device, storage_mode)
             )
             if storage_spec.format != storage_format:
                 raise RuntimeError("Mismatched TM2D Born storage format resolution.")
+            if storage_mode != STORAGE_DEVICE:
+                raise RuntimeError("TM2D Born gradients require device storage.")
             shot_bytes_uncomp = storage_spec.shot_bytes
-            # The scattered-field history is needed only by the nonlinear
-            # physics correction.  A Gauss-Newton HVP differentiates the
-            # background receiver output only and must not pay this cost.
+            # Scattered-field history is only needed by the nonlinear correction.
             direct_snapshot_tensors = snapshot_allocator.group(
                 2, background_grad_possible and enable_second_order
             )
-            ey_storage = snapshot_allocator.allocate(
-                store_ey_needed and not reuse_background
-            )
-            curl_storage = snapshot_allocator.allocate(
-                store_curl_needed and not reuse_background
-            )
-            ey_store_1, ey_store_3, ey_filenames_ptr = (
-                ey_storage.device,
-                ey_storage.host,
-                ey_storage.filenames_ptr,
-            )
-            curl_store_1, curl_store_3, curl_filenames_ptr = (
-                curl_storage.device,
-                curl_storage.host,
-                curl_storage.filenames_ptr,
-            )
-            backward_storage_tensors = snapshot_allocator.tensors[-4:]
-            backward_storage_objects = snapshot_allocator.storage_objects
-            backward_storage_filename_arrays = snapshot_allocator.filename_arrays
             if reuse_background:
-                ey_store_1 = cached_ey_store
-                curl_store_1 = cached_curl_store
-                ey_store_3 = snapshot_allocator.empty()
-                curl_store_3 = snapshot_allocator.empty()
-                backward_storage_tensors = [
-                    ey_store_1,
-                    ey_store_3,
-                    curl_store_1,
-                    curl_store_3,
-                ]
+                ey_store = cached_ey_store
+                curl_store = cached_curl_store
                 if n_shots % background_n_shots != 0:
                     raise ValueError(
                         "Direction-batched shots must be a multiple of cached "
@@ -241,248 +213,127 @@ class BornTMForwardFunc(torch.autograd.Function):
                         1, n_shots // background_n_shots, 1
                     )
                 )
+            else:
+                ey_store = snapshot_allocator.direct(store_ey_needed)
+                curl_store = snapshot_allocator.direct(store_curl_needed)
             if capture_background_adjoint:
-                if storage_mode != STORAGE_DEVICE:
-                    raise NotImplementedError(
-                        "Reusable TM2D background adjoints require device storage."
-                    )
                 lambda_store = snapshot_allocator.direct(True)
             elif reuse_background and cached_lambda_store.numel() > 0:
                 lambda_store = cached_lambda_store
-
-            if reuse_background:
-                forward_func = backend_utils.get_backend_function(
-                    "maxwell_tm",
-                    "born_tangent_forward_with_storage",
-                    accuracy,
-                    coeff_dtype,
-                    backend_device,
-                )
-                forward_func(
-                    backend_utils.tensor_to_ptr(ca),
-                    backend_utils.tensor_to_ptr(cb),
-                    backend_utils.tensor_to_ptr(cq),
-                    backend_utils.tensor_to_ptr(dca),
-                    backend_utils.tensor_to_ptr(dcb),
-                    backend_utils.tensor_to_ptr(df),
-                    backend_utils.tensor_to_ptr(dEy),
-                    backend_utils.tensor_to_ptr(dHx),
-                    backend_utils.tensor_to_ptr(dHz),
-                    backend_utils.tensor_to_ptr(dm_Ey_x),
-                    backend_utils.tensor_to_ptr(dm_Ey_z),
-                    backend_utils.tensor_to_ptr(dm_Hx_z),
-                    backend_utils.tensor_to_ptr(dm_Hz_x),
-                    backend_utils.tensor_to_ptr(receiver_amplitudes),
-                    backend_utils.tensor_to_ptr(ey_store_1),
-                    backend_utils.tensor_to_ptr(curl_store_1),
-                    backend_utils.tensor_to_ptr(direct_snapshot_tensors[0]),
-                    backend_utils.tensor_to_ptr(direct_snapshot_tensors[1]),
-                    backend_utils.tensor_to_ptr(ay),
-                    backend_utils.tensor_to_ptr(by),
-                    backend_utils.tensor_to_ptr(ay_h),
-                    backend_utils.tensor_to_ptr(by_h),
-                    backend_utils.tensor_to_ptr(ax),
-                    backend_utils.tensor_to_ptr(bx),
-                    backend_utils.tensor_to_ptr(ax_h),
-                    backend_utils.tensor_to_ptr(bx_h),
-                    backend_utils.tensor_to_ptr(ky),
-                    backend_utils.tensor_to_ptr(ky_h),
-                    backend_utils.tensor_to_ptr(kx),
-                    backend_utils.tensor_to_ptr(kx_h),
-                    backend_utils.tensor_to_ptr(sources_i),
-                    backend_utils.tensor_to_ptr(receivers_i),
-                    rdy,
-                    rdx,
-                    dt,
-                    nt,
-                    n_shots,
-                    ny,
-                    nx,
-                    n_sources,
-                    n_receivers,
-                    step_ratio,
-                    storage_format,
-                    background_n_shots,
-                    ca_batched,
-                    cb_batched,
-                    cq_batched,
-                    0,
-                    pml_y0,
-                    pml_x0,
-                    pml_y1,
-                    pml_x1,
-                    n_threads,
-                    device_idx,
-                    compute_stream_handle,
-                )
-            else:
-                forward_func = backend_utils.get_backend_function(
-                    "maxwell_tm",
-                    "born_forward_with_storage",
-                    accuracy,
-                    coeff_dtype,
-                    backend_device,
-                )
-                forward_func(
-                    backend_utils.tensor_to_ptr(ca),
-                    backend_utils.tensor_to_ptr(cb),
-                    backend_utils.tensor_to_ptr(cq),
-                    backend_utils.tensor_to_ptr(dca),
-                    backend_utils.tensor_to_ptr(dcb),
-                    backend_utils.tensor_to_ptr(f0),
-                    backend_utils.tensor_to_ptr(df),
-                    backend_utils.tensor_to_ptr(Ey),
-                    backend_utils.tensor_to_ptr(Hx),
-                    backend_utils.tensor_to_ptr(Hz),
-                    backend_utils.tensor_to_ptr(m_Ey_x),
-                    backend_utils.tensor_to_ptr(m_Ey_z),
-                    backend_utils.tensor_to_ptr(m_Hx_z),
-                    backend_utils.tensor_to_ptr(m_Hz_x),
-                    backend_utils.tensor_to_ptr(dEy),
-                    backend_utils.tensor_to_ptr(dHx),
-                    backend_utils.tensor_to_ptr(dHz),
-                    backend_utils.tensor_to_ptr(dm_Ey_x),
-                    backend_utils.tensor_to_ptr(dm_Ey_z),
-                    backend_utils.tensor_to_ptr(dm_Hx_z),
-                    backend_utils.tensor_to_ptr(dm_Hz_x),
-                    backend_utils.tensor_to_ptr(receiver_amplitudes),
-                    backend_utils.tensor_to_ptr(background_receiver_amplitudes),
-                    backend_utils.tensor_to_ptr(ey_store_1),
-                    backend_utils.tensor_to_ptr(ey_store_3),
-                    ey_filenames_ptr,
-                    backend_utils.tensor_to_ptr(curl_store_1),
-                    backend_utils.tensor_to_ptr(curl_store_3),
-                    curl_filenames_ptr,
-                    backend_utils.tensor_to_ptr(direct_snapshot_tensors[0]),
-                    backend_utils.tensor_to_ptr(direct_snapshot_tensors[1]),
-                    backend_utils.tensor_to_ptr(ay),
-                    backend_utils.tensor_to_ptr(by),
-                    backend_utils.tensor_to_ptr(ay_h),
-                    backend_utils.tensor_to_ptr(by_h),
-                    backend_utils.tensor_to_ptr(ax),
-                    backend_utils.tensor_to_ptr(bx),
-                    backend_utils.tensor_to_ptr(ax_h),
-                    backend_utils.tensor_to_ptr(bx_h),
-                    backend_utils.tensor_to_ptr(ky),
-                    backend_utils.tensor_to_ptr(ky_h),
-                    backend_utils.tensor_to_ptr(kx),
-                    backend_utils.tensor_to_ptr(kx_h),
-                    backend_utils.tensor_to_ptr(sources_i),
-                    backend_utils.tensor_to_ptr(receivers_i),
-                    rdy,
-                    rdx,
-                    dt,
-                    nt,
-                    n_shots,
-                    ny,
-                    nx,
-                    n_sources,
-                    n_receivers,
-                    step_ratio,
-                    storage_mode,
-                    storage_format,
-                    shot_bytes_uncomp,
-                    store_ey_needed,
-                    store_curl_needed,
-                    ca_batched,
-                    cb_batched,
-                    cq_batched,
-                    0,
-                    pml_y0,
-                    pml_x0,
-                    pml_y1,
-                    pml_x1,
-                    n_threads,
-                    device_idx,
-                    compute_stream_handle,
-                    storage_stream_handle,
-                )
+            native_storage = make_native_storage(
+                {
+                    TM2DStorageRole.EY: ey_store,
+                    TM2DStorageRole.CURL_H: curl_store,
+                    TM2DStorageRole.DIRECT_EY: direct_snapshot_tensors[0],
+                    TM2DStorageRole.DIRECT_CURL_H: direct_snapshot_tensors[1],
+                    TM2DStorageRole.LAMBDA_EY: lambda_store,
+                },
+                storage_format=storage_format,
+                shot_bytes=shot_bytes_uncomp,
+            )
         else:
-            forward_func = backend_utils.get_backend_function(
-                "maxwell_tm",
-                "born_forward",
-                accuracy,
-                coeff_dtype,
-                backend_device,
-            )
-            compute_stream_handle, _, stream_keepalive = _make_tm_storage_streams(
-                device, STORAGE_NONE
-            )
-            forward_func(
-                backend_utils.tensor_to_ptr(ca),
-                backend_utils.tensor_to_ptr(cb),
-                backend_utils.tensor_to_ptr(cq),
-                backend_utils.tensor_to_ptr(dca),
-                backend_utils.tensor_to_ptr(dcb),
-                backend_utils.tensor_to_ptr(f0),
-                backend_utils.tensor_to_ptr(df),
-                backend_utils.tensor_to_ptr(Ey),
-                backend_utils.tensor_to_ptr(Hx),
-                backend_utils.tensor_to_ptr(Hz),
-                backend_utils.tensor_to_ptr(m_Ey_x),
-                backend_utils.tensor_to_ptr(m_Ey_z),
-                backend_utils.tensor_to_ptr(m_Hx_z),
-                backend_utils.tensor_to_ptr(m_Hz_x),
-                backend_utils.tensor_to_ptr(dEy),
-                backend_utils.tensor_to_ptr(dHx),
-                backend_utils.tensor_to_ptr(dHz),
-                backend_utils.tensor_to_ptr(dm_Ey_x),
-                backend_utils.tensor_to_ptr(dm_Ey_z),
-                backend_utils.tensor_to_ptr(dm_Hx_z),
-                backend_utils.tensor_to_ptr(dm_Hz_x),
-                backend_utils.tensor_to_ptr(receiver_amplitudes),
-                backend_utils.tensor_to_ptr(background_receiver_amplitudes),
-                backend_utils.tensor_to_ptr(ay),
-                backend_utils.tensor_to_ptr(by),
-                backend_utils.tensor_to_ptr(ay_h),
-                backend_utils.tensor_to_ptr(by_h),
-                backend_utils.tensor_to_ptr(ax),
-                backend_utils.tensor_to_ptr(bx),
-                backend_utils.tensor_to_ptr(ax_h),
-                backend_utils.tensor_to_ptr(bx_h),
-                backend_utils.tensor_to_ptr(ky),
-                backend_utils.tensor_to_ptr(ky_h),
-                backend_utils.tensor_to_ptr(kx),
-                backend_utils.tensor_to_ptr(kx_h),
-                backend_utils.tensor_to_ptr(sources_i),
-                backend_utils.tensor_to_ptr(receivers_i),
-                rdy,
-                rdx,
-                dt,
-                nt,
-                n_shots,
-                ny,
-                nx,
-                n_sources,
-                n_receivers,
-                step_ratio,
-                ca_batched,
-                cb_batched,
-                cq_batched,
-                0,
-                pml_y0,
-                pml_x0,
-                pml_y1,
-                pml_x1,
-                n_threads,
-                device_idx,
-                compute_stream_handle,
+            compute_stream_handle, _storage_stream_handle, stream_keepalive = (
+                _make_tm_storage_streams(device, STORAGE_NONE)
             )
 
-        if not backward_storage_tensors:
-            backward_storage_tensors = [
-                torch.empty(0, device=device, dtype=store_dtype),
-                torch.empty(0, device=device, dtype=store_dtype),
-                torch.empty(0, device=device, dtype=store_dtype),
-                torch.empty(0, device=device, dtype=store_dtype),
-            ]
-        if not backward_storage_filename_arrays:
-            backward_storage_filename_arrays = [None, None]
+        backward_storage_tensors = [ey_store, curl_store]
+        flags = NativePlanFlag(0)
+        if ca_batched:
+            flags |= NativePlanFlag.CA_BATCHED
+        if cb_batched:
+            flags |= NativePlanFlag.CB_BATCHED
+        if cq_batched:
+            flags |= NativePlanFlag.CQ_BATCHED
+        if ca.requires_grad:
+            flags |= NativePlanFlag.CA_REQUIRES_GRAD
+        if cb.requires_grad:
+            flags |= NativePlanFlag.CB_REQUIRES_GRAD
+        if dca_requires_grad:
+            flags |= NativePlanFlag.DCA_REQUIRES_GRAD
+        if dcb_requires_grad:
+            flags |= NativePlanFlag.DCB_REQUIRES_GRAD
+        if store_ey_needed:
+            flags |= NativePlanFlag.STORE_EY
+        if store_curl_needed:
+            flags |= NativePlanFlag.STORE_CURL_H
+        if reuse_background:
+            flags |= NativePlanFlag.REUSE_BACKGROUND
+        if capture_background_adjoint:
+            flags |= NativePlanFlag.CAPTURE_BACKGROUND_ADJOINT
+        if reuse_background and cached_lambda_store.numel() > 0:
+            flags |= NativePlanFlag.REUSE_BACKGROUND_ADJOINT
+
+        native_buffers = make_native_buffer_set(
+            {
+                TM2DBuffer.CA: ca,
+                TM2DBuffer.CB: cb,
+                TM2DBuffer.CQ: cq,
+                TM2DBuffer.SOURCE: f0,
+                TM2DBuffer.DCA: dca,
+                TM2DBuffer.DCB: dcb,
+                TM2DBuffer.D_SOURCE: df,
+                TM2DBuffer.EY: Ey,
+                TM2DBuffer.HX: Hx,
+                TM2DBuffer.HZ: Hz,
+                TM2DBuffer.MEMORY_EY_X: m_Ey_x,
+                TM2DBuffer.MEMORY_EY_Z: m_Ey_z,
+                TM2DBuffer.MEMORY_HX_Z: m_Hx_z,
+                TM2DBuffer.MEMORY_HZ_X: m_Hz_x,
+                TM2DBuffer.D_EY: dEy,
+                TM2DBuffer.D_HX: dHx,
+                TM2DBuffer.D_HZ: dHz,
+                TM2DBuffer.D_MEMORY_EY_X: dm_Ey_x,
+                TM2DBuffer.D_MEMORY_EY_Z: dm_Ey_z,
+                TM2DBuffer.D_MEMORY_HX_Z: dm_Hx_z,
+                TM2DBuffer.D_MEMORY_HZ_X: dm_Hz_x,
+                TM2DBuffer.D_RECEIVER: receiver_amplitudes,
+                TM2DBuffer.BACKGROUND_RECEIVER: background_receiver_amplitudes,
+                TM2DBuffer.CPML_AY: ay,
+                TM2DBuffer.CPML_BY: by,
+                TM2DBuffer.CPML_AYH: ay_h,
+                TM2DBuffer.CPML_BYH: by_h,
+                TM2DBuffer.CPML_AX: ax,
+                TM2DBuffer.CPML_BX: bx,
+                TM2DBuffer.CPML_AXH: ax_h,
+                TM2DBuffer.CPML_BXH: bx_h,
+                TM2DBuffer.CPML_KY: ky,
+                TM2DBuffer.CPML_KYH: ky_h,
+                TM2DBuffer.CPML_KX: kx,
+                TM2DBuffer.CPML_KXH: kx_h,
+                TM2DBuffer.SOURCE_INDEX: sources_i,
+                TM2DBuffer.RECEIVER_INDEX: receivers_i,
+            }
+        )
+        native_workspace = make_native_workspace({}, stream=compute_stream_handle)
+        config = make_plan_config(
+            dimension=NativeDimension.TM2D,
+            operation=NativeOperation.JVP,
+            device=backend_device,
+            dtype=coeff_dtype,
+            stencil=accuracy,
+            nt=nt,
+            n_shots=n_shots,
+            spatial_shape=(ny, nx),
+            n_sources_per_shot=n_sources,
+            n_receivers_per_shot=n_receivers,
+            step_ratio=step_ratio,
+            start_t=0,
+            pml=(pml_y0, pml_x0, pml_y1, pml_x1),
+            reciprocal_spacing=(rdy, rdx),
+            dt=dt,
+            flags=flags,
+            background_n_shots=background_n_shots,
+            n_threads=n_threads,
+        )
+        with NativeExecutionPlan(config) as plan:
+            plan.execute_forward(
+                native_buffers,
+                storage=native_storage,
+                workspace=native_workspace,
+            )
 
         ctx_data = {
             "backward_storage_tensors": backward_storage_tensors,
-            "backward_storage_objects": backward_storage_objects,
-            "backward_storage_filename_arrays": backward_storage_filename_arrays,
             "storage_mode": storage_mode,
             "storage_format": storage_format,
             "shot_bytes_uncomp": shot_bytes_uncomp,
@@ -527,9 +378,6 @@ class BornTMForwardFunc(torch.autograd.Function):
         ctx._ctx_handle_id = ctx_handle_id
         backward_storage_tensors = ctx_data["backward_storage_tensors"]
         direct_snapshot_tensors = ctx_data["direct_snapshot_tensors"]
-        ctx.backward_storage_filename_arrays = ctx_data[
-            "backward_storage_filename_arrays"
-        ]
 
         ctx.save_for_backward(
             inputs[0],  # dca
@@ -589,15 +437,14 @@ class BornTMForwardFunc(torch.autograd.Function):
         ctx.enable_second_order = ctx_data["enable_second_order"]
         ctx.background_n_shots = ctx_data["background_n_shots"]
         ctx.background_grad_required = any(ctx.needs_input_grad[i] for i in (2, 3, 5))
-        ctx.n_threads = inputs[57]
-        ctx.backend_device = inputs[58]
+        ctx.n_threads = inputs[56]
+        ctx.backend_device = inputs[57]
         ctx.n_inputs = len(inputs)
 
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
     ) -> tuple[torch.Tensor | None, ...]:
-        from .. import backend_utils
 
         grad_outputs_list = list(grad_outputs)
         if len(grad_outputs_list) == 10:
@@ -646,10 +493,8 @@ class BornTMForwardFunc(torch.autograd.Function):
             kx_h,
             sources_i,
             receivers_i,
-            ey_store_1,
-            ey_store_3,
-            curl_store_1,
-            curl_store_3,
+            ey_store,
+            curl_store,
             dey_store,
             dcurl_store,
             lambda_store,
@@ -657,19 +502,6 @@ class BornTMForwardFunc(torch.autograd.Function):
 
         device = ca.device
         coeff_dtype = ca.dtype
-
-        import ctypes
-
-        if ctx.storage_mode == STORAGE_DISK:
-            ey_filenames_ptr = ctypes.cast(
-                ctx.backward_storage_filename_arrays[0], ctypes.c_void_p
-            )
-            curl_filenames_ptr = ctypes.cast(
-                ctx.backward_storage_filename_arrays[1], ctypes.c_void_p
-            )
-        else:
-            ey_filenames_ptr = 0
-            curl_filenames_ptr = 0
 
         bg_ca_requires_grad = ctx.needs_input_grad[2]
         bg_cb_requires_grad = ctx.needs_input_grad[3]
@@ -858,17 +690,109 @@ class BornTMForwardFunc(torch.autograd.Function):
         store_ey_needed = ctx.dca_requires_grad or model_grad_requested
         store_curl_needed = ctx.dcb_requires_grad or model_grad_requested
 
-        device_idx = (
-            device.index if device.type == "cuda" and device.index is not None else 0
-        )
-        compute_stream_handle, storage_stream_handle, stream_keepalive = (
+        compute_stream_handle, _storage_stream_handle, stream_keepalive = (
             _make_tm_storage_streams(device, ctx.storage_mode)
         )
         ctx.stream_keepalive = stream_keepalive
-        grad_ca_shot_ptr = grad_ca_shot
-        grad_cb_shot_ptr = grad_cb_shot
-        grad_dca_shot_ptr = grad_dca_shot
-        grad_dcb_shot_ptr = grad_dcb_shot
+        native_storage = make_native_storage(
+            {
+                TM2DStorageRole.EY: ey_store,
+                TM2DStorageRole.CURL_H: curl_store,
+                TM2DStorageRole.DIRECT_EY: dey_store,
+                TM2DStorageRole.DIRECT_CURL_H: dcurl_store,
+                TM2DStorageRole.LAMBDA_EY: lambda_store,
+            },
+            storage_format=ctx.storage_format,
+            shot_bytes=ctx.shot_bytes_uncomp,
+        )
+
+        flags = NativePlanFlag(0)
+        if ctx.ca_batched:
+            flags |= NativePlanFlag.CA_BATCHED
+        if ctx.cb_batched:
+            flags |= NativePlanFlag.CB_BATCHED
+        if ctx.cq_batched:
+            flags |= NativePlanFlag.CQ_BATCHED
+        if bg_ca_requires_grad:
+            flags |= NativePlanFlag.CA_REQUIRES_GRAD
+        if bg_cb_requires_grad:
+            flags |= NativePlanFlag.CB_REQUIRES_GRAD
+        if ctx.dca_requires_grad:
+            flags |= NativePlanFlag.DCA_REQUIRES_GRAD
+        if ctx.dcb_requires_grad:
+            flags |= NativePlanFlag.DCB_REQUIRES_GRAD
+        if store_ey_needed:
+            flags |= NativePlanFlag.STORE_EY
+        if store_curl_needed:
+            flags |= NativePlanFlag.STORE_CURL_H
+        if ctx.reuse_background:
+            flags |= NativePlanFlag.REUSE_BACKGROUND
+        if ctx.capture_background_adjoint:
+            flags |= NativePlanFlag.CAPTURE_BACKGROUND_ADJOINT
+        if ctx.reuse_background_adjoint:
+            flags |= NativePlanFlag.REUSE_BACKGROUND_ADJOINT
+
+        common_buffers = {
+            TM2DBuffer.CA: ca,
+            TM2DBuffer.CB: cb,
+            TM2DBuffer.CQ: cq,
+            TM2DBuffer.SOURCE: f0,
+            TM2DBuffer.DCA: dca,
+            TM2DBuffer.DCB: dcb,
+            TM2DBuffer.D_SOURCE: df,
+            TM2DBuffer.GRAD_RECEIVER: grad_r,
+            TM2DBuffer.GRAD_BACKGROUND_RECEIVER: grad_background_r,
+            TM2DBuffer.CPML_AY: ay,
+            TM2DBuffer.CPML_BY: by,
+            TM2DBuffer.CPML_AYH: ay_h,
+            TM2DBuffer.CPML_BYH: by_h,
+            TM2DBuffer.CPML_AX: ax,
+            TM2DBuffer.CPML_BX: bx,
+            TM2DBuffer.CPML_AXH: ax_h,
+            TM2DBuffer.CPML_BXH: bx_h,
+            TM2DBuffer.CPML_KY: ky,
+            TM2DBuffer.CPML_KYH: ky_h,
+            TM2DBuffer.CPML_KX: kx,
+            TM2DBuffer.CPML_KXH: kx_h,
+            TM2DBuffer.SOURCE_INDEX: sources_i,
+            TM2DBuffer.RECEIVER_INDEX: receivers_i,
+        }
+
+        def execute_native_vjp(
+            operation: NativeOperation,
+            buffer_values: dict,
+            workspace_values: dict,
+        ) -> None:
+            config = make_plan_config(
+                dimension=NativeDimension.TM2D,
+                operation=operation,
+                device=ctx.backend_device,
+                dtype=coeff_dtype,
+                stencil=ctx.accuracy,
+                nt=ctx.nt,
+                n_shots=ctx.n_shots,
+                spatial_shape=(ctx.ny, ctx.nx),
+                n_sources_per_shot=ctx.n_sources,
+                n_receivers_per_shot=ctx.n_receivers,
+                step_ratio=ctx.step_ratio,
+                start_t=ctx.nt,
+                pml=(ctx.pml_y0, ctx.pml_x0, ctx.pml_y1, ctx.pml_x1),
+                reciprocal_spacing=(ctx.rdy, ctx.rdx),
+                dt=ctx.dt,
+                flags=flags,
+                background_n_shots=ctx.background_n_shots,
+                n_threads=ctx.n_threads,
+            )
+            buffers = make_native_buffer_set(common_buffers | buffer_values)
+            workspace = make_native_workspace(
+                workspace_values, stream=compute_stream_handle
+            )
+            with NativeExecutionPlan(config) as plan:
+                plan.execute_vjp(
+                    buffers,
+                    storage=native_storage,
+                    workspace=workspace,
+                )
 
         if needs_background_backward and not needs_bggrad:
             _zero_tensors_(
@@ -886,87 +810,30 @@ class BornTMForwardFunc(torch.autograd.Function):
                 _zero_tensors_(grad_ca_shot)
             if not ctx.cb_batched:
                 _zero_tensors_(grad_cb_shot)
-            background_backward_func = backend_utils.get_backend_function(
-                "maxwell_tm",
-                ("background_vjp_reuse" if ctx.reuse_background else "backward"),
-                ctx.accuracy,
-                coeff_dtype,
-                ctx.backend_device,
+            execute_native_vjp(
+                NativeOperation.VJP,
+                {
+                    TM2DBuffer.GRAD_RECEIVER: grad_background_r,
+                    TM2DBuffer.GRAD_BACKGROUND_RECEIVER: grad_background_r,
+                    TM2DBuffer.LAMBDA_EY: lambda_ey,
+                    TM2DBuffer.LAMBDA_HX: lambda_hx,
+                    TM2DBuffer.LAMBDA_HZ: lambda_hz,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_X: m_lambda_ey_x,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_Z: m_lambda_ey_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HX_Z: m_lambda_hx_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HZ_X: m_lambda_hz_x,
+                    TM2DBuffer.GRAD_SOURCE: grad_f0,
+                    TM2DBuffer.GRAD_BACKGROUND_SOURCE: grad_f0,
+                    TM2DBuffer.GRAD_CA: grad_ca,
+                    TM2DBuffer.GRAD_CB: grad_cb,
+                },
+                {
+                    TM2DWorkspaceRole.ADJOINT_MEMORY: adjoint_memory_scratch,
+                    TM2DWorkspaceRole.GRAD_CA_PER_SHOT: grad_ca_shot,
+                    TM2DWorkspaceRole.GRAD_CB_PER_SHOT: grad_cb_shot,
+                },
             )
-            background_shot_args = (
-                (ctx.background_n_shots,) if ctx.reuse_background else ()
-            )
-            background_backward_func(
-                backend_utils.tensor_to_ptr(ca),
-                backend_utils.tensor_to_ptr(cb),
-                backend_utils.tensor_to_ptr(cq),
-                backend_utils.tensor_to_ptr(grad_background_r),
-                backend_utils.tensor_to_ptr(lambda_ey),
-                backend_utils.tensor_to_ptr(lambda_hx),
-                backend_utils.tensor_to_ptr(lambda_hz),
-                backend_utils.tensor_to_ptr(m_lambda_ey_x),
-                backend_utils.tensor_to_ptr(m_lambda_ey_z),
-                backend_utils.tensor_to_ptr(m_lambda_hx_z),
-                backend_utils.tensor_to_ptr(m_lambda_hz_x),
-                backend_utils.tensor_to_ptr(adjoint_memory_scratch),
-                backend_utils.tensor_to_ptr(ey_store_1),
-                backend_utils.tensor_to_ptr(ey_store_3),
-                ey_filenames_ptr,
-                backend_utils.tensor_to_ptr(curl_store_1),
-                backend_utils.tensor_to_ptr(curl_store_3),
-                curl_filenames_ptr,
-                backend_utils.tensor_to_ptr(grad_f0),
-                backend_utils.tensor_to_ptr(grad_ca),
-                backend_utils.tensor_to_ptr(grad_cb),
-                backend_utils.tensor_to_ptr(grad_ca_shot_ptr),
-                backend_utils.tensor_to_ptr(grad_cb_shot_ptr),
-                backend_utils.tensor_to_ptr(ay),
-                backend_utils.tensor_to_ptr(by),
-                backend_utils.tensor_to_ptr(ay_h),
-                backend_utils.tensor_to_ptr(by_h),
-                backend_utils.tensor_to_ptr(ax),
-                backend_utils.tensor_to_ptr(bx),
-                backend_utils.tensor_to_ptr(ax_h),
-                backend_utils.tensor_to_ptr(bx_h),
-                backend_utils.tensor_to_ptr(ky),
-                backend_utils.tensor_to_ptr(ky_h),
-                backend_utils.tensor_to_ptr(kx),
-                backend_utils.tensor_to_ptr(kx_h),
-                backend_utils.tensor_to_ptr(sources_i),
-                backend_utils.tensor_to_ptr(receivers_i),
-                ctx.rdy,
-                ctx.rdx,
-                ctx.dt,
-                ctx.nt,
-                ctx.n_shots,
-                ctx.ny,
-                ctx.nx,
-                ctx.n_sources,
-                ctx.n_receivers,
-                ctx.step_ratio,
-                ctx.storage_mode,
-                ctx.storage_format,
-                ctx.shot_bytes_uncomp,
-                *background_shot_args,
-                bg_ca_requires_grad,
-                bg_cb_requires_grad,
-                ctx.ca_batched,
-                ctx.cb_batched,
-                ctx.cq_batched,
-                ctx.nt,
-                ctx.pml_y0,
-                ctx.pml_x0,
-                ctx.pml_y1,
-                ctx.pml_x1,
-                ctx.n_threads,
-                device_idx,
-                compute_stream_handle,
-                storage_stream_handle,
-            )
-            # The native backward accumulates per-shot coefficient gradients
-            # into the ``*_shot`` outputs.  Unbatched coefficients are reduced
-            # by the kernel; batched coefficients must expose those per-shot
-            # buffers directly to autograd.
+            # Batched coefficient gradients are already per-shot outputs.
             if ctx.ca_batched and bg_ca_requires_grad:
                 grad_ca = grad_ca_shot
             if ctx.cb_batched and bg_cb_requires_grad:
@@ -983,113 +850,44 @@ class BornTMForwardFunc(torch.autograd.Function):
             eta_source_old = torch.empty_like(lambda_ey)
             work_eta_x = torch.empty_like(lambda_ey)
             work_eta_z = torch.empty_like(lambda_ey)
-            bggrad_grad_f0 = grad_f0
-            bggrad_grad_ca = grad_ca
-            bggrad_grad_cb = grad_cb
-            bggrad_grad_ca_shot_ptr = grad_ca_shot_ptr
-            bggrad_grad_cb_shot_ptr = grad_cb_shot_ptr
             if not ctx.ca_batched:
                 _zero_tensors_(grad_ca_shot, grad_dca_shot)
             if not ctx.cb_batched:
                 _zero_tensors_(grad_cb_shot, grad_dcb_shot)
-            full_hvp_incremental_adjoint_func = (
-                backend_utils.get_tm2d_full_hvp_incremental_adjoint_function(
-                    ctx.accuracy,
-                    coeff_dtype,
-                    ctx.backend_device,
-                )
-            )
-            full_hvp_incremental_adjoint_func(
-                backend_utils.tensor_to_ptr(ca),
-                backend_utils.tensor_to_ptr(cb),
-                backend_utils.tensor_to_ptr(cq),
-                backend_utils.tensor_to_ptr(dca),
-                backend_utils.tensor_to_ptr(dcb),
-                backend_utils.tensor_to_ptr(f0),
-                backend_utils.tensor_to_ptr(df),
-                backend_utils.tensor_to_ptr(grad_r),
-                backend_utils.tensor_to_ptr(grad_background_r),
-                backend_utils.tensor_to_ptr(ey_store_1),
-                backend_utils.tensor_to_ptr(ey_store_3),
-                ey_filenames_ptr,
-                backend_utils.tensor_to_ptr(curl_store_1),
-                backend_utils.tensor_to_ptr(curl_store_3),
-                curl_filenames_ptr,
-                backend_utils.tensor_to_ptr(dey_store),
-                backend_utils.tensor_to_ptr(dcurl_store),
-                backend_utils.tensor_to_ptr(lambda_store),
-                ctx.background_n_shots,
-                backend_utils.tensor_to_ptr(lambda_ey),
-                backend_utils.tensor_to_ptr(lambda_hx),
-                backend_utils.tensor_to_ptr(lambda_hz),
-                backend_utils.tensor_to_ptr(bg_eta_ey),
-                backend_utils.tensor_to_ptr(bg_eta_hx),
-                backend_utils.tensor_to_ptr(bg_eta_hz),
-                backend_utils.tensor_to_ptr(bggrad_grad_f0),
-                backend_utils.tensor_to_ptr(grad_f),
-                backend_utils.tensor_to_ptr(bggrad_grad_ca),
-                backend_utils.tensor_to_ptr(bggrad_grad_cb),
-                backend_utils.tensor_to_ptr(grad_dca),
-                backend_utils.tensor_to_ptr(grad_dcb),
-                backend_utils.tensor_to_ptr(m_lambda_ey_x),
-                backend_utils.tensor_to_ptr(m_lambda_ey_z),
-                backend_utils.tensor_to_ptr(m_lambda_hx_z),
-                backend_utils.tensor_to_ptr(m_lambda_hz_x),
-                backend_utils.tensor_to_ptr(m_eta_ey_x),
-                backend_utils.tensor_to_ptr(m_eta_ey_z),
-                backend_utils.tensor_to_ptr(m_eta_hx_z),
-                backend_utils.tensor_to_ptr(m_eta_hz_x),
-                backend_utils.tensor_to_ptr(eta_source_old),
-                backend_utils.tensor_to_ptr(work_eta_x),
-                backend_utils.tensor_to_ptr(work_eta_z),
-                backend_utils.tensor_to_ptr(bggrad_grad_ca_shot_ptr),
-                backend_utils.tensor_to_ptr(bggrad_grad_cb_shot_ptr),
-                backend_utils.tensor_to_ptr(grad_dca_shot_ptr),
-                backend_utils.tensor_to_ptr(grad_dcb_shot_ptr),
-                backend_utils.tensor_to_ptr(adjoint_memory_scratch),
-                backend_utils.tensor_to_ptr(ay),
-                backend_utils.tensor_to_ptr(by),
-                backend_utils.tensor_to_ptr(ay_h),
-                backend_utils.tensor_to_ptr(by_h),
-                backend_utils.tensor_to_ptr(ax),
-                backend_utils.tensor_to_ptr(bx),
-                backend_utils.tensor_to_ptr(ax_h),
-                backend_utils.tensor_to_ptr(bx_h),
-                backend_utils.tensor_to_ptr(ky),
-                backend_utils.tensor_to_ptr(ky_h),
-                backend_utils.tensor_to_ptr(kx),
-                backend_utils.tensor_to_ptr(kx_h),
-                backend_utils.tensor_to_ptr(sources_i),
-                backend_utils.tensor_to_ptr(receivers_i),
-                ctx.rdy,
-                ctx.rdx,
-                ctx.dt,
-                ctx.nt,
-                ctx.n_shots,
-                ctx.ny,
-                ctx.nx,
-                ctx.n_sources,
-                ctx.n_receivers,
-                ctx.step_ratio,
-                ctx.storage_mode,
-                ctx.storage_format,
-                ctx.shot_bytes_uncomp,
-                store_ey_needed,
-                store_curl_needed,
-                ctx.capture_background_adjoint,
-                ctx.reuse_background_adjoint,
-                ctx.ca_batched,
-                ctx.cb_batched,
-                ctx.cq_batched,
-                ctx.nt,
-                ctx.pml_y0,
-                ctx.pml_x0,
-                ctx.pml_y1,
-                ctx.pml_x1,
-                ctx.n_threads,
-                device_idx,
-                compute_stream_handle,
-                storage_stream_handle,
+            execute_native_vjp(
+                NativeOperation.SECOND_VJP,
+                {
+                    TM2DBuffer.LAMBDA_EY: lambda_ey,
+                    TM2DBuffer.LAMBDA_HX: lambda_hx,
+                    TM2DBuffer.LAMBDA_HZ: lambda_hz,
+                    TM2DBuffer.ETA_EY: bg_eta_ey,
+                    TM2DBuffer.ETA_HX: bg_eta_hx,
+                    TM2DBuffer.ETA_HZ: bg_eta_hz,
+                    TM2DBuffer.GRAD_BACKGROUND_SOURCE: grad_f0,
+                    TM2DBuffer.GRAD_SOURCE: grad_f,
+                    TM2DBuffer.GRAD_CA: grad_ca,
+                    TM2DBuffer.GRAD_CB: grad_cb,
+                    TM2DBuffer.GRAD_DCA: grad_dca,
+                    TM2DBuffer.GRAD_DCB: grad_dcb,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_X: m_lambda_ey_x,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_Z: m_lambda_ey_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HX_Z: m_lambda_hx_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HZ_X: m_lambda_hz_x,
+                    TM2DBuffer.MEMORY_ETA_EY_X: m_eta_ey_x,
+                    TM2DBuffer.MEMORY_ETA_EY_Z: m_eta_ey_z,
+                    TM2DBuffer.MEMORY_ETA_HX_Z: m_eta_hx_z,
+                    TM2DBuffer.MEMORY_ETA_HZ_X: m_eta_hz_x,
+                },
+                {
+                    TM2DWorkspaceRole.ADJOINT_MEMORY: adjoint_memory_scratch,
+                    TM2DWorkspaceRole.GRAD_CA_PER_SHOT: grad_ca_shot,
+                    TM2DWorkspaceRole.GRAD_CB_PER_SHOT: grad_cb_shot,
+                    TM2DWorkspaceRole.GRAD_DCA_PER_SHOT: grad_dca_shot,
+                    TM2DWorkspaceRole.GRAD_DCB_PER_SHOT: grad_dcb_shot,
+                    TM2DWorkspaceRole.ETA_SOURCE_OLD: eta_source_old,
+                    TM2DWorkspaceRole.WORK_ETA_X: work_eta_x,
+                    TM2DWorkspaceRole.WORK_ETA_Z: work_eta_z,
+                },
             )
         elif needs_born_backward:
             _zero_tensors_(
@@ -1105,79 +903,26 @@ class BornTMForwardFunc(torch.autograd.Function):
                 grad_dca_shot,
                 grad_dcb_shot,
             )
-            backward_func = backend_utils.get_backend_function(
-                "maxwell_tm",
-                "born_backward",
-                ctx.accuracy,
-                coeff_dtype,
-                ctx.backend_device,
-            )
-            backward_func(
-                backend_utils.tensor_to_ptr(ca),
-                backend_utils.tensor_to_ptr(cb),
-                backend_utils.tensor_to_ptr(cq),
-                backend_utils.tensor_to_ptr(grad_r),
-                backend_utils.tensor_to_ptr(lambda_ey),
-                backend_utils.tensor_to_ptr(lambda_hx),
-                backend_utils.tensor_to_ptr(lambda_hz),
-                backend_utils.tensor_to_ptr(m_lambda_ey_x),
-                backend_utils.tensor_to_ptr(m_lambda_ey_z),
-                backend_utils.tensor_to_ptr(m_lambda_hx_z),
-                backend_utils.tensor_to_ptr(m_lambda_hz_x),
-                backend_utils.tensor_to_ptr(ey_store_1),
-                backend_utils.tensor_to_ptr(ey_store_3),
-                ey_filenames_ptr,
-                backend_utils.tensor_to_ptr(curl_store_1),
-                backend_utils.tensor_to_ptr(curl_store_3),
-                curl_filenames_ptr,
-                backend_utils.tensor_to_ptr(grad_f),
-                backend_utils.tensor_to_ptr(grad_dca),
-                backend_utils.tensor_to_ptr(grad_dcb),
-                backend_utils.tensor_to_ptr(grad_dca_shot_ptr),
-                backend_utils.tensor_to_ptr(grad_dcb_shot_ptr),
-                backend_utils.tensor_to_ptr(work_x),
-                backend_utils.tensor_to_ptr(work_z),
-                backend_utils.tensor_to_ptr(ay),
-                backend_utils.tensor_to_ptr(by),
-                backend_utils.tensor_to_ptr(ay_h),
-                backend_utils.tensor_to_ptr(by_h),
-                backend_utils.tensor_to_ptr(ax),
-                backend_utils.tensor_to_ptr(bx),
-                backend_utils.tensor_to_ptr(ax_h),
-                backend_utils.tensor_to_ptr(bx_h),
-                backend_utils.tensor_to_ptr(ky),
-                backend_utils.tensor_to_ptr(ky_h),
-                backend_utils.tensor_to_ptr(kx),
-                backend_utils.tensor_to_ptr(kx_h),
-                backend_utils.tensor_to_ptr(sources_i),
-                backend_utils.tensor_to_ptr(receivers_i),
-                ctx.rdy,
-                ctx.rdx,
-                ctx.dt,
-                ctx.nt,
-                ctx.n_shots,
-                ctx.ny,
-                ctx.nx,
-                ctx.n_sources,
-                ctx.n_receivers,
-                ctx.step_ratio,
-                ctx.storage_mode,
-                ctx.storage_format,
-                ctx.shot_bytes_uncomp,
-                ctx.dca_requires_grad,
-                ctx.dcb_requires_grad,
-                ctx.ca_batched,
-                ctx.cb_batched,
-                ctx.cq_batched,
-                ctx.nt,
-                ctx.pml_y0,
-                ctx.pml_x0,
-                ctx.pml_y1,
-                ctx.pml_x1,
-                ctx.n_threads,
-                device_idx,
-                compute_stream_handle,
-                storage_stream_handle,
+            execute_native_vjp(
+                NativeOperation.JVP,
+                {
+                    TM2DBuffer.LAMBDA_EY: lambda_ey,
+                    TM2DBuffer.LAMBDA_HX: lambda_hx,
+                    TM2DBuffer.LAMBDA_HZ: lambda_hz,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_X: m_lambda_ey_x,
+                    TM2DBuffer.MEMORY_LAMBDA_EY_Z: m_lambda_ey_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HX_Z: m_lambda_hx_z,
+                    TM2DBuffer.MEMORY_LAMBDA_HZ_X: m_lambda_hz_x,
+                    TM2DBuffer.GRAD_SOURCE: grad_f,
+                    TM2DBuffer.GRAD_DCA: grad_dca,
+                    TM2DBuffer.GRAD_DCB: grad_dcb,
+                },
+                {
+                    TM2DWorkspaceRole.GRAD_DCA_PER_SHOT: grad_dca_shot,
+                    TM2DWorkspaceRole.GRAD_DCB_PER_SHOT: grad_dcb_shot,
+                    TM2DWorkspaceRole.WORK_X: work_x,
+                    TM2DWorkspaceRole.WORK_Z: work_z,
+                },
             )
 
         if ctx.dca_requires_grad and not ctx.ca_batched:
@@ -1309,6 +1054,8 @@ def tm2d_receiver_hvp_native(
     data_gradient: torch.Tensor | None = None,
     storage_mode: str = "device",
     storage_compression: bool | str | None = None,
+    storage_bytes_limit_device: int | None = None,
+    n_threads: int | None = None,
     background_cache: dict[str, Any] | None = None,
     capture_background_cache: bool = False,
 ) -> (
@@ -1368,36 +1115,35 @@ def tm2d_receiver_hvp_native(
         mu_fixed,
         vepsilon,
         vsigma,
-        None,
-        None,
-        grid_spacing,
-        dt,
-        source_amplitude,
-        source_location,
-        receiver_location,
-        stencil,
-        pml_width,
-        max_vel,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        nt,
-        "epsilon_sigma",
-        model_gradient_sampling_interval,
-        linearize_source,
+        grid_spacing=grid_spacing,
+        dt=dt,
+        source_amplitude=source_amplitude,
+        source_location=source_location,
+        receiver_location=receiver_location,
+        stencil=stencil,
+        pml_width=pml_width,
+        max_vel=max_vel,
+        Ey_0=None,
+        Hx_0=None,
+        Hz_0=None,
+        m_Ey_x_0=None,
+        m_Ey_z_0=None,
+        m_Hx_z_0=None,
+        m_Hz_x_0=None,
+        dEy_0=None,
+        dHx_0=None,
+        dHz_0=None,
+        dm_Ey_x_0=None,
+        dm_Ey_z_0=None,
+        dm_Hx_z_0=None,
+        dm_Hz_x_0=None,
+        nt=nt,
+        model_gradient_sampling_interval=model_gradient_sampling_interval,
+        linearize_source=linearize_source,
         storage_mode=storage_mode,
         storage_compression=storage_compression,
+        storage_bytes_limit_device=storage_bytes_limit_device,
+        n_threads=n_threads,
         return_background_receiver_amplitudes=True,
         background_cache=background_cache,
         capture_background_cache=capture_background_cache,

@@ -14,8 +14,8 @@
  *   H_x^{n+1/2} = H_x^{n-1/2} - C_q * D_z^h[E_y]
  *   H_z^{n+1/2} = H_z^{n-1/2} + C_q * D_x^h[E_y]
  *
- * Backward propagation uses the same time-stepping kernels as forward
- * propagation and images the stored forward fields against lambda fields.
+ * Backward propagation applies the exact discrete transpose in reverse phase
+ * order and images stored forward fields against lambda_Ey.
  *
  * Model gradients:
  *   ∂J/∂C_a = Σ_n E_y^n * λ_Ey^{n+1}
@@ -36,6 +36,7 @@
 #include <type_traits>
 #include "common_gpu.h"
 #include "storage_utils.h"
+#include "native/native_abi.h"
 
 #ifndef TIDE_DEVICE
 #define TIDE_DEVICE cuda
@@ -66,39 +67,40 @@ TIDE_HOST_DEVICE T tide_min(T a, T b) {
   return a < b ? a : b;
 }
 
-// Device constants
-// Keep a single scalar type for grid spacing in the unified TU build.
-// Per-dtype kernels cast as needed.
-__constant__ double rdy;
-__constant__ double rdx;
-__constant__ int64_t n_shots;
-__constant__ int64_t ny;
-__constant__ int64_t nx;
-__constant__ int64_t shot_numel;
-__constant__ int64_t n_sources_per_shot;
-__constant__ int64_t n_receivers_per_shot;
-__constant__ int64_t pml_y0;
-__constant__ int64_t pml_y1;
-__constant__ int64_t pml_x0;
-__constant__ int64_t pml_x1;
-__constant__ bool ca_batched;
-__constant__ bool cb_batched;
-__constant__ bool cq_batched;
+struct TMDeviceConfig {
+  double rdy;
+  double rdx;
+  int64_t n_shots;
+  int64_t ny;
+  int64_t nx;
+  int64_t shot_numel;
+  int64_t n_sources_per_shot;
+  int64_t n_receivers_per_shot;
+  int64_t pml_y0;
+  int64_t pml_y1;
+  int64_t pml_x0;
+  int64_t pml_x1;
+  bool ca_batched;
+  bool cb_batched;
+  bool cq_batched;
+};
 
 // Add source to field
 template <typename T>
 __global__ void add_sources_ey(T *__restrict const ey,
                                T const *__restrict const f,
-                               int64_t const *__restrict const sources_i) {
+                               int64_t const *__restrict const sources_i,
+                               TMDeviceConfig const config) {
   int64_t source_idx =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t shot_idx =
       (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
-  if (source_idx < n_sources_per_shot && shot_idx < n_shots) {
-    int64_t k = shot_idx * n_sources_per_shot + source_idx;
+  if (source_idx < config.n_sources_per_shot &&
+      shot_idx < config.n_shots) {
+    int64_t k = shot_idx * config.n_sources_per_shot + source_idx;
     int64_t const src = sources_i[k];
     if (0 <= src) {
-      ey[shot_idx * shot_numel + src] += f[k];
+      ey[shot_idx * config.shot_numel + src] += f[k];
     }
   }
 }
@@ -108,34 +110,37 @@ template <typename T>
 __global__ void
 add_adjoint_sources_ey(T *__restrict const ey,
                        T const *__restrict const f,
-                       int64_t const *__restrict const receivers_i) {
+                       int64_t const *__restrict const receivers_i,
+                       TMDeviceConfig const config) {
   int64_t receiver_idx =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t shot_idx =
       (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
-  if (receiver_idx < n_receivers_per_shot && shot_idx < n_shots) {
-    int64_t k = shot_idx * n_receivers_per_shot + receiver_idx;
+  if (receiver_idx < config.n_receivers_per_shot &&
+      shot_idx < config.n_shots) {
+    int64_t k = shot_idx * config.n_receivers_per_shot + receiver_idx;
     int64_t const rec = receivers_i[k];
     if (0 <= rec) {
-      ey[shot_idx * shot_numel + rec] += f[k];
+      ey[shot_idx * config.shot_numel + rec] += f[k];
     }
   }
 }
 
 // Record field at receiver locations
 template <typename T>
-__global__ void record_receivers_ey(T *__restrict const r,
-                                    T const *__restrict const ey,
-                                    int64_t const *__restrict receivers_i) {
+__global__ void record_receivers_ey(
+    T *__restrict const r, T const *__restrict const ey,
+    int64_t const *__restrict receivers_i, TMDeviceConfig const config) {
   int64_t receiver_idx =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t shot_idx =
       (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
-  if (receiver_idx < n_receivers_per_shot && shot_idx < n_shots) {
-    int64_t k = shot_idx * n_receivers_per_shot + receiver_idx;
+  if (receiver_idx < config.n_receivers_per_shot &&
+      shot_idx < config.n_shots) {
+    int64_t k = shot_idx * config.n_receivers_per_shot + receiver_idx;
     int64_t const rec = receivers_i[k];
     if (0 <= rec) {
-      r[k] = ey[shot_idx * shot_numel + rec];
+      r[k] = ey[shot_idx * config.shot_numel + rec];
     }
   }
 }
@@ -146,16 +151,18 @@ template <typename T>
 __global__ void
 record_adjoint_at_sources(T *__restrict const grad_f,
                           T const *__restrict const lambda_ey,
-                          int64_t const *__restrict sources_i) {
+                          int64_t const *__restrict sources_i,
+                          TMDeviceConfig const config) {
   int64_t source_idx =
       (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
   int64_t shot_idx =
       (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;
-  if (source_idx < n_sources_per_shot && shot_idx < n_shots) {
-    int64_t k = shot_idx * n_sources_per_shot + source_idx;
+  if (source_idx < config.n_sources_per_shot &&
+      shot_idx < config.n_shots) {
+    int64_t k = shot_idx * config.n_sources_per_shot + source_idx;
     int64_t const src = sources_i[k];
     if (0 <= src) {
-      grad_f[k] = lambda_ey[shot_idx * shot_numel + src];
+      grad_f[k] = lambda_ey[shot_idx * config.shot_numel + src];
     }
   }
 }
